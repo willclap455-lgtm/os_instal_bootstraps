@@ -40,11 +40,11 @@ Default-on modules are the safe baseline: `base`, `cli`, `python`, and `ops`. Ev
 - **hardening** — UFW, fail2ban, unattended-upgrades, auditd, AppArmor, AIDE, Lynis, rkhunter
 - **core** — CLI tools, OpenSSH server, chrony, sysstat
 - **languages** — Python (`uv`/`pyenv` in the target home, never `sudo pip`), Node, Go, Rust, Java, Ruby, PHP, Perl
-- **web** — Nginx, Apache, Caddy, HAProxy, Certbot, Varnish
+- **web** — Nginx, HAProxy, Certbot, Varnish
 - **databases** — MySQL, PostgreSQL, MariaDB, SQLite, Redis, Memcached
 - **directory** — OpenLDAP, Samba, Kerberos, SSSD/realmd/adcli, Winbind
 - **mail** — Postfix, Dovecot, Rspamd, OpenDKIM, SpamAssassin
-- **collab** — Nextcloud on Apache/PHP/MariaDB/Redis
+- **collab** — Nextcloud on Nginx/PHP-FPM/MariaDB/Redis
 - **containers** — Docker CE, Podman, LXC, Libvirt/KVM
 - **network** — WireGuard, OpenVPN, strongSwan, BIND9, Unbound, dnsmasq, Kea DHCP, NFS, Avahi, SNMP, Keepalived, FRR, BIRD, Nmap, tcpdump
 - **media** — FFmpeg, PipeWire/ALSA, SoX, ImageMagick, MediaInfo, yt-dlp, MPD, Icecast, VLC, OBS Studio
