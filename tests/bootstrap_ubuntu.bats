@@ -40,6 +40,7 @@ load_script() {
   [[ "${output}" == *"--rollback"* ]]
   [[ "${output}" == *"--theme"* ]]
   [[ "${output}" == *"--no-tui"* ]]
+  [[ "${output}" == *"--list-modules"* ]]
 }
 
 @test "unknown flag fails loudly" {
@@ -319,6 +320,24 @@ sys.exit(0 if os.WIFEXITED(status) else 1)
 PY
   [ "${status}" -eq 0 ]
   [[ "${output}" == *"[X]"* || "${output}" == *"[ ]"* || "${output}" == *"bootstrap-ubuntu"* ]]
+}
+
+@test "--list-modules prints a rich catalog" {
+  run bash "${SCRIPT}" --list-modules
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"postgres"* ]]
+  [[ "${output}" == *"samba"* ]]
+  [[ "${output}" == *"ldap"* ]]
+  [[ "${output}" == *"nextcloud"* ]]
+  [[ "${output}" == *"postfix"* ]]
+  [[ "${output}" == *"ffmpeg"* ]]
+  [[ "${output}" == *"wireguard"* ]]
+}
+
+@test "default drop-in directory is beside the script" {
+  unset BOOTSTRAP_DROPIN_DIR
+  load_script
+  [ "${DROPIN_DIR}" = "${ROOT}/modules" ]
 }
 
 @test "drop-in directory can register an extra module" {
