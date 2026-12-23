@@ -70,7 +70,7 @@ Target user is `SUDO_USER` when set; otherwise the current user (with a warning 
 - Interrupted runs restore the terminal, release the lock, and mark the active module `FAIL`
 - UFW allows the detected SSH port before enable
 
-A module failure is recorded and the installer continues with the remaining selected modules. The end summary lists every failure and the rollback command for that run.
+A module failure is recorded and the installer continues with the remaining selected modules. The end summary lists every failure and the rollback command for that run. After a vendor repo is written, apt indexes are refreshed again so the new packages are visible before install.
 
 Rollback a run:
 

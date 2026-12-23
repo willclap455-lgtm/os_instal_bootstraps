@@ -1303,6 +1303,10 @@ import_profile() {
 
 ## === SECTION 40: REPOSITORY INTELLIGENCE ENGINE ===
 
+mark_apt_dirty() {
+  APT_UPDATED=0
+}
+
 repo_apt_update() {
   if [[ "${APT_UPDATED}" -eq 1 && "${REFRESH_APT}" -eq 0 ]]; then
     return 0
@@ -1313,7 +1317,10 @@ repo_apt_update() {
     return 0
   fi
   log_info "Running apt-get update"
-  apt-get update -y
+  if ! apt-get update -y; then
+    log_error "apt-get update failed"
+    return 1
+  fi
   APT_UPDATED=1
 }
 
@@ -1448,6 +1455,7 @@ EOF
 )"
   repo_install_keyring "${name}" "${keyring_url_or_path}"
   printf '%s\n' "${content}" | write_file_atomic "${sources_path}" "0644"
+  mark_apt_dirty
   MOD_REPO_EFFECTIVE["${name}"]="VENDOR"
   return 0
 }
@@ -1470,12 +1478,46 @@ port_in_use() {
 }
 
 pkg_install() {
-  repo_apt_update
+  repo_apt_update || return 1
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log_info "DRY-RUN: apt-get install -y --no-install-recommends $(join_args "$@")"
     return 0
   fi
-  apt-get install -y --no-install-recommends "$@"
+  apt-get install -y --no-install-recommends "$@" || return 1
+}
+
+unit_file_exists() {
+  local unit="$1"
+  local path
+  for path in \
+    "/etc/systemd/system/${unit}.service" \
+    "/lib/systemd/system/${unit}.service" \
+    "/usr/lib/systemd/system/${unit}.service"; do
+    if [[ -f "${path}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+enable_unit() {
+  local unit="$1"
+  if [[ "${unit}" == "plexmediaserver" ]] && ! unit_file_exists plexmediaserver \
+    && [[ -f /usr/lib/plexmediaserver/lib/plexmediaserver.service ]]; then
+    install -m 0644 /usr/lib/plexmediaserver/lib/plexmediaserver.service \
+      /etc/systemd/system/plexmediaserver.service
+  fi
+  if have_cmd systemctl; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  if ! unit_file_exists "${unit}"; then
+    module_fail "systemd unit ${unit}.service does not exist after package install"
+    return 1
+  fi
+  if ! systemctl enable --now "${unit}"; then
+    module_fail "failed to enable or start ${unit}.service"
+    return 1
+  fi
 }
 
 run_cmd() {
@@ -1990,9 +2032,9 @@ apply_docker() {
   docker_vendor_or_distro
   repo_apt_update
   if [[ "${MOD_REPO_EFFECTIVE[docker]}" == "DISTRO" ]]; then
-    pkg_install docker.io docker-compose-v2
+    pkg_install docker.io docker-compose-v2 || return 1
   else
-    pkg_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+    pkg_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
   fi
   local daemon_json="/etc/docker/daemon.json"
   local desired
@@ -2027,7 +2069,7 @@ EOF
       usermod -aG docker "${TARGET_USER}"
     fi
   fi
-  systemctl enable --now docker
+  enable_unit docker || return 1
 }
 
 verify_docker() {
@@ -2338,12 +2380,12 @@ apply_jellyfin() {
   vendor_media_repo "jellyfin" "https://repo.jellyfin.org/ubuntu" "${OS_CODENAME}" "main" \
     "https://repo.jellyfin.org/jellyfin_team.gpg.key" "jellyfin"
   repo_apt_update
-  pkg_install jellyfin
+  pkg_install jellyfin || return 1
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log_info "DRY-RUN: systemctl enable --now jellyfin"
     return 0
   fi
-  systemctl enable --now jellyfin
+  enable_unit jellyfin || return 1
 }
 
 verify_jellyfin() {
@@ -2365,14 +2407,21 @@ plan_plex() {
 
 apply_plex() {
   vendor_media_repo "plex" "https://repo.plex.tv/deb" "public" "main" \
-    "https://downloads.plex.tv/plex-keys/PlexSign.key" "plexmediaserver"
+    "https://downloads.plex.tv/plex-keys/PlexSign.v2.key" "plexmediaserver"
   repo_apt_update
-  pkg_install plexmediaserver
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    if ! gpg --show-keys --with-subkey-fingerprints "${APT_KEYRING_DIR}/plex.gpg" 2>/dev/null \
+      | grep -q "B406F0897A39A570804260540A05F1E6E7AFD573"; then
+      module_fail "Plex keyring is missing signing subkey B406F0897A39A570804260540A05F1E6E7AFD573"
+      return 1
+    fi
+  fi
+  pkg_install plexmediaserver || return 1
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log_info "DRY-RUN: systemctl enable --now plexmediaserver"
     return 0
   fi
-  systemctl enable --now plexmediaserver
+  enable_unit plexmediaserver || return 1
 }
 
 verify_plex() {
@@ -2777,7 +2826,9 @@ ensure_runtime_indexes() {
     return 0
   fi
   log_info "Refreshing apt indexes so candidate versions are current"
-  repo_apt_update
+  if ! repo_apt_update; then
+    log_error "Initial apt-get update failed; continuing so later modules can still run"
+  fi
 }
 
 report_runtime_candidates() {
