@@ -51,6 +51,7 @@ load_script() {
   [[ "${output}" == *"--theme"* ]]
   [[ "${output}" == *"--no-tui"* ]]
   [[ "${output}" == *"--list-modules"* ]]
+  [[ "${output}" == *"--replace-db"* ]]
 }
 
 @test "unknown flag fails loudly" {
@@ -480,6 +481,72 @@ EOF
   [ "${plex_rows}" -eq 1 ]
   [[ "${output}" != *$'\njellyfin '* ]]
   [[ "${output}" != *$'\nplex '* ]]
+}
+
+@test "selecting mysql and mariadb warns that they replace each other" {
+  run bash "${SCRIPT}" --dry-run --no-tui --select mysql,mariadb --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"WARNING:"* ]]
+  [[ "${output}" == *"replace each other"* ]]
+  [[ "${output}" == *"DRY-RUN: replacement warning only"* ]]
+}
+
+@test "selecting mariadb warns when mysql is installed" {
+  if ! dpkg-query -W -f='${Status}' mysql-server 2>/dev/null | grep -q 'install ok installed'; then
+    skip "mysql-server is not installed on this host"
+  fi
+  run bash "${SCRIPT}" --dry-run --no-tui --select mariadb --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"WARNING:"* ]]
+  [[ "${output}" == *"MySQL is installed"* ]]
+  [[ "${output}" == *"MariaDB"* ]]
+}
+
+@test "selecting nextcloud warns when mysql is installed" {
+  if ! dpkg-query -W -f='${Status}' mysql-server 2>/dev/null | grep -q 'install ok installed'; then
+    skip "mysql-server is not installed on this host"
+  fi
+  run bash "${SCRIPT}" --dry-run --no-tui --select nextcloud --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"WARNING:"* ]]
+  [[ "${output}" == *"MySQL is installed"* ]]
+  [[ "${output}" == *"Nextcloud"* ]]
+}
+
+@test "db-node profile warns that mysql and mariadb replace each other" {
+  run bash "${SCRIPT}" --dry-run --no-tui --profile db-node --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"WARNING:"* ]]
+  [[ "${output}" == *"replace each other"* ]]
+}
+
+@test "selecting mysql alone does not warn when mariadb is absent" {
+  if dpkg-query -W -f='${Status}' mariadb-server 2>/dev/null | grep -q 'install ok installed'; then
+    skip "mariadb-server is installed on this host"
+  fi
+  run bash "${SCRIPT}" --dry-run --no-tui --select mysql --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" != *"WARNING:"* ]]
+  [[ "${output}" != *"replacement warning only"* ]]
+}
+
+@test "non-interactive database replacement requires --replace-db" {
+  if [ "$(id -u)" -eq 0 ]; then
+    run bash "${SCRIPT}" --no-tui --yes --select mysql,mariadb
+  elif sudo -n true 2>/dev/null; then
+    run sudo -n env \
+      BOOTSTRAP_STATE_DIR="${BOOTSTRAP_STATE_DIR}" \
+      BOOTSTRAP_BACKUP_DIR="${BOOTSTRAP_BACKUP_DIR}" \
+      BOOTSTRAP_LOG_DIR="${BOOTSTRAP_LOG_DIR}" \
+      BOOTSTRAP_DROPIN_DIR="${BOOTSTRAP_DROPIN_DIR}" \
+      BOOTSTRAP_LOCK_FILE="${BOOTSTRAP_LOCK_FILE}" \
+      bash "${SCRIPT}" --no-tui --yes --select mysql,mariadb
+  else
+    skip "requires root or passwordless sudo to reach confirmation"
+  fi
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"WARNING:"* ]]
+  [[ "${output}" == *"--replace-db"* ]]
 }
 
 @test "drop-in directory can register an extra module" {

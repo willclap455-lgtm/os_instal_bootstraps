@@ -25,6 +25,7 @@ sudo ./bootstrap-ubuntu.sh --dry-run --no-tui --select base,cli,python,ops
 | `--theme NAME` | `amber`, `cyan`, `green`, `mono` |
 | `--dry-run` | Print planned actions; no system mutations |
 | `--yes` | Confirm apply in non-interactive mode |
+| `--replace-db` | Confirm that MySQL or MariaDB may replace the other server |
 | `--check-updates` | Show installed vs candidate versions |
 | `--refresh` | Force `apt-get update` this run |
 | `--rollback TIMESTAMP` | Restore files from a previous run |
@@ -71,6 +72,8 @@ Target user is `SUDO_USER` when set; otherwise the current user (with a warning 
 - UFW allows the detected SSH port before enable
 
 A module failure is recorded and the installer continues with the remaining selected modules. The end summary lists every failure and the rollback command for that run. After a vendor repo is written, apt indexes are refreshed again so the new packages are visible before install.
+
+On Ubuntu 24.04 and 26.04, `mysql-server` and `mariadb-server` replace each other. Selecting MySQL while MariaDB is installed, selecting MariaDB or Nextcloud while MySQL is installed, or selecting both in one run prints a red warning. Interactive runs must type `REPLACE`. Non-interactive runs must pass `--replace-db` in addition to `--yes`.
 
 Rollback a run:
 
