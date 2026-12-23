@@ -333,8 +333,20 @@ PY
   [[ "${output}" == *"ffmpeg"* ]]
   [[ "${output}" == *"wireguard"* ]]
   [[ "${output}" == *"nginx"* ]]
+  [[ "${output}" == *"jellyfin"* ]]
+  [[ "${output}" == *"plex"* ]]
   [[ "${output}" != *"apache"* ]]
   [[ "${output}" != *"caddy"* ]]
+}
+
+@test "jellyfin and plex dry-run plan vendor repos" {
+  run bash "${SCRIPT}" --dry-run --no-tui --select jellyfin,plex --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"jellyfin: repo mode"* ]]
+  [[ "${output}" == *"plex: repo mode"* ]]
+  [[ "${output}" == *"DRY-RUN: install keyring"* ]]
+  [[ "${output}" == *"jellyfin.sources"* || "${output}" == *"jellyfin"* ]]
+  [[ "${output}" == *"Dry-run complete"* ]]
 }
 
 @test "TUI id column fits spamassassin" {
