@@ -825,7 +825,7 @@ apply_preset() {
       mod_select_ids base cli postfix dovecot rspamd opendkim ops
       ;;
     media)
-      mod_select_ids base cli ffmpeg audio sox imagemagick mpd icecast ops
+      mod_select_ids base cli ffmpeg audio sox imagemagick mpd icecast jellyfin plex ops
       ;;
     *)
       PRESET_NAME=""
@@ -2206,6 +2206,126 @@ verify_nextcloud() {
   [[ -f /var/www/nextcloud/index.php ]]
 }
 
+# --- jellyfin / plex ---
+
+vendor_media_repo() {
+  local id="$1"
+  local uris="$2"
+  local suites="$3"
+  local components="$4"
+  local key="$5"
+  local pkg="$6"
+  local mode="${MOD_REPO_MODE[${id}]:-AUTO}"
+  local rc=0
+  local candidate=""
+
+  if [[ "${mode}" == "DISTRO" ]]; then
+    MOD_REPO_EFFECTIVE["${id}"]="DISTRO"
+    return 0
+  fi
+
+  repo_ensure_deb822 "${id}" "${uris}" "${suites}" "${components}" "${key}" "${OS_ARCH}" || rc=$?
+  if [[ "${rc}" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "${rc}" -ne 2 ]]; then
+    return "${rc}"
+  fi
+  if [[ "${mode}" == "VENDOR" ]]; then
+    die "${id} vendor repo requested but suite ${suites} is unavailable"
+  fi
+  candidate="$(apt-cache policy "${pkg}" 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
+  if [[ -z "${candidate}" || "${candidate}" == "(none)" ]]; then
+    die "${id}: vendor repo unavailable and ${pkg} is not in the distro archive"
+  fi
+  log_warn "${id}: using distro package ${pkg}"
+  MOD_REPO_EFFECTIVE["${id}"]="DISTRO"
+}
+
+probe_vendor_media() {
+  local id="$1"
+  local uris="$2"
+  local suites="$3"
+  local pkg="$4"
+  local port="$5"
+  local mode="${MOD_REPO_MODE[${id}]:-AUTO}"
+  local release="${uris%/}/dists/${suites}/Release"
+
+  MOD_STATUS["${id}"]="PROBE"
+  if [[ "${mode}" == "DISTRO" ]]; then
+    log_info "${id} repo mode DISTRO"
+    MOD_REPO_EFFECTIVE["${id}"]="DISTRO"
+  elif repo_probe_url "${release}" "${PROBE_TIMEOUT}"; then
+    log_info "${id} vendor suite ${suites} is reachable"
+    MOD_REPO_EFFECTIVE["${id}"]="VENDOR"
+  else
+    log_warn "${id} vendor suite ${suites} missing; AUTO will try distro packages"
+    MOD_REPO_EFFECTIVE["${id}"]="DISTRO"
+  fi
+  if port_in_use "${port}"; then
+    log_warn "Port ${port} already in use"
+  fi
+  repo_policy_info "${pkg}" >/dev/null || true
+}
+
+probe_jellyfin() {
+  probe_vendor_media "jellyfin" "https://repo.jellyfin.org/ubuntu" "${OS_CODENAME}" "jellyfin" "8096"
+}
+
+plan_jellyfin() {
+  plan_add "jellyfin: repo mode ${MOD_REPO_MODE[jellyfin]:-AUTO} effective ${MOD_REPO_EFFECTIVE[jellyfin]:-AUTO}"
+  plan_add "jellyfin: install jellyfin from the vendor deb822 repo and enable jellyfin.service"
+}
+
+apply_jellyfin() {
+  vendor_media_repo "jellyfin" "https://repo.jellyfin.org/ubuntu" "${OS_CODENAME}" "main" \
+    "https://repo.jellyfin.org/jellyfin_team.gpg.key" "jellyfin"
+  repo_apt_update
+  pkg_install jellyfin
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: systemctl enable --now jellyfin"
+    return 0
+  fi
+  systemctl enable --now jellyfin
+}
+
+verify_jellyfin() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify jellyfin"
+    return 0
+  fi
+  systemctl is-active --quiet jellyfin
+}
+
+probe_plex() {
+  probe_vendor_media "plex" "https://repo.plex.tv/deb" "public" "plexmediaserver" "32400"
+}
+
+plan_plex() {
+  plan_add "plex: repo mode ${MOD_REPO_MODE[plex]:-AUTO} effective ${MOD_REPO_EFFECTIVE[plex]:-AUTO}"
+  plan_add "plex: install plexmediaserver from the vendor deb822 repo and enable plexmediaserver.service"
+}
+
+apply_plex() {
+  vendor_media_repo "plex" "https://repo.plex.tv/deb" "public" "main" \
+    "https://downloads.plex.tv/plex-keys/PlexSign.key" "plexmediaserver"
+  repo_apt_update
+  pkg_install plexmediaserver
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: systemctl enable --now plexmediaserver"
+    return 0
+  fi
+  systemctl enable --now plexmediaserver
+}
+
+verify_plex() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify plex"
+    return 0
+  fi
+  systemctl is-active --quiet plexmediaserver
+}
+
 init_builtin_modules() {
   MOD_ORDER=()
 
@@ -2300,6 +2420,10 @@ init_builtin_modules() {
   register_pkg_module "icecast" "Icecast" "streaming media server" 0 "media" "icecast2" "icecast2"
   register_pkg_module "vlc" "VLC" "media player" 0 "media" "vlc" ""
   register_pkg_module "obs" "OBS Studio" "recording and streaming" 0 "media" "obs-studio" ""
+  register_module "jellyfin" "Jellyfin" "vendor deb822 media server on port 8096" 0 \
+    probe_jellyfin plan_jellyfin apply_jellyfin verify_jellyfin "media"
+  register_module "plex" "Plex" "vendor deb822 media server on port 32400" 0 \
+    probe_plex plan_plex apply_plex verify_plex "media"
 
   register_pkg_module "cockpit" "Cockpit" "web admin console" 0 "monitor" "cockpit" "cockpit"
   register_pkg_module "netdata" "Netdata" "real-time monitoring" 0 "monitor" "netdata" "netdata"
@@ -2574,6 +2698,8 @@ check_updates_report() {
         postgres) pkgs=(postgresql postgresql-contrib) ;;
         samba) pkgs=(samba smbclient cifs-utils) ;;
         nextcloud) pkgs=(nginx php-fpm mariadb-server redis-server) ;;
+        jellyfin) pkgs=(jellyfin) ;;
+        plex) pkgs=(plexmediaserver) ;;
         docker) pkgs=(docker-ce docker.io) ;;
         ops) pkgs=(logrotate) ;;
         *) pkgs=() ;;

@@ -47,7 +47,7 @@ Default-on modules are the safe baseline: `base`, `cli`, `python`, and `ops`. Ev
 - **collab** — Nextcloud on Nginx/PHP-FPM/MariaDB/Redis
 - **containers** — Docker CE, Podman, LXC, Libvirt/KVM
 - **network** — WireGuard, OpenVPN, strongSwan, BIND9, Unbound, dnsmasq, Kea DHCP, NFS, Avahi, SNMP, Keepalived, FRR, BIRD, Nmap, tcpdump
-- **media** — FFmpeg, PipeWire/ALSA, SoX, ImageMagick, MediaInfo, yt-dlp, MPD, Icecast, VLC, OBS Studio
+- **media** — FFmpeg, PipeWire/ALSA, SoX, ImageMagick, MediaInfo, yt-dlp, MPD, Icecast, VLC, OBS Studio, Jellyfin, Plex
 - **monitor** — Cockpit, Netdata, Prometheus node exporter, Zabbix agent, Glances
 - **ops** — journald limits and logrotate
 

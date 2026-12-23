@@ -16,6 +16,17 @@ register_module "hello" "Hello drop-in" "example custom module" 0 \
   probe_hello plan_hello apply_hello verify_hello "custom"
 ```
 
+Jellyfin and Plex in the built-in catalog are fuller examples: they probe a vendor Release file, write a deb822 `.sources` entry plus keyring, then install and enable the service. A drop-in can do the same thing:
+
+```bash
+probe_jellyfin_local() { probe_vendor_media jellyfin https://repo.jellyfin.org/ubuntu "${OS_CODENAME}" jellyfin 8096; }
+plan_jellyfin_local()  { plan_add "jellyfin-local: install jellyfin"; }
+apply_jellyfin_local() { apply_jellyfin; }
+verify_jellyfin_local(){ verify_jellyfin; }
+register_module "jellyfin-local" "Jellyfin local" "drop-in wrapper around the vendor repo helper" 0 \
+  probe_jellyfin_local plan_jellyfin_local apply_jellyfin_local verify_jellyfin_local "media"
+```
+
 Or register a package bundle:
 
 ```bash
