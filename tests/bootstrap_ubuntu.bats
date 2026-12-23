@@ -1,0 +1,264 @@
+#!/usr/bin/env bats
+# Tests for bootstrap-ubuntu.sh: CLI flags, dry-run, repo fallback, toggles, idempotency.
+
+setup() {
+  ROOT="$(cd "$(dirname "${BATS_TEST_FILENAME}")/.." && pwd)"
+  SCRIPT="${ROOT}/bootstrap-ubuntu.sh"
+  export BOOTSTRAP_TESTING=1
+  export BOOTSTRAP_STATE_DIR="${BATS_TEST_TMPDIR}/state"
+  export BOOTSTRAP_BACKUP_DIR="${BATS_TEST_TMPDIR}/backups"
+  export BOOTSTRAP_LOG_DIR="${BATS_TEST_TMPDIR}/logs"
+  export BOOTSTRAP_DROPIN_DIR="${BATS_TEST_TMPDIR}/modules.d"
+  export BOOTSTRAP_LOCK_FILE="${BATS_TEST_TMPDIR}/bootstrap.lock"
+  export BOOTSTRAP_APT_KEYRING_DIR="${BATS_TEST_TMPDIR}/keyrings"
+  export BOOTSTRAP_APT_SOURCES_DIR="${BATS_TEST_TMPDIR}/sources.list.d"
+  export BOOTSTRAP_PROBE_TIMEOUT=2
+  export BOOTSTRAP_PROBE_RETRIES=1
+  mkdir -p "${BOOTSTRAP_STATE_DIR}" "${BOOTSTRAP_BACKUP_DIR}" "${BOOTSTRAP_LOG_DIR}" \
+    "${BOOTSTRAP_DROPIN_DIR}" "${BOOTSTRAP_APT_KEYRING_DIR}" "${BOOTSTRAP_APT_SOURCES_DIR}"
+}
+
+load_script() {
+  # shellcheck disable=SC1090
+  . "${SCRIPT}"
+  bootstrap_init_runtime
+  init_builtin_modules
+}
+
+@test "script exists and is bash 5 compatible syntax" {
+  [ -f "${SCRIPT}" ]
+  run bash -n "${SCRIPT}"
+  [ "${status}" -eq 0 ]
+}
+
+@test "--help exits 0 and lists core flags" {
+  run bash "${SCRIPT}" --help
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"--dry-run"* ]]
+  [[ "${output}" == *"--select"* ]]
+  [[ "${output}" == *"--profile"* ]]
+  [[ "${output}" == *"--rollback"* ]]
+  [[ "${output}" == *"--theme"* ]]
+  [[ "${output}" == *"--no-tui"* ]]
+}
+
+@test "unknown flag fails loudly" {
+  run bash "${SCRIPT}" --definitely-not-a-flag
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"Unknown argument"* ]]
+}
+
+@test "invalid theme is rejected" {
+  run bash "${SCRIPT}" --theme neon --help
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"Unknown theme"* ]]
+}
+
+@test "invalid profile is rejected" {
+  run bash "${SCRIPT}" --no-tui --profile not-a-profile --dry-run
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"Unknown profile"* ]]
+}
+
+@test "unknown module in --select is rejected" {
+  run bash "${SCRIPT}" --no-tui --select base,nope --dry-run
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"Unknown module"* ]]
+}
+
+@test "non-interactive apply without --yes fails confirmation" {
+  if [ "$(id -u)" -eq 0 ]; then
+    run bash "${SCRIPT}" --no-tui --select ops
+  elif sudo -n true 2>/dev/null; then
+    run sudo -n env \
+      BOOTSTRAP_STATE_DIR="${BOOTSTRAP_STATE_DIR}" \
+      BOOTSTRAP_BACKUP_DIR="${BOOTSTRAP_BACKUP_DIR}" \
+      BOOTSTRAP_LOG_DIR="${BOOTSTRAP_LOG_DIR}" \
+      BOOTSTRAP_DROPIN_DIR="${BOOTSTRAP_DROPIN_DIR}" \
+      BOOTSTRAP_LOCK_FILE="${BOOTSTRAP_LOCK_FILE}" \
+      bash "${SCRIPT}" --no-tui --select ops
+  else
+    skip "requires root or passwordless sudo to reach confirmation"
+  fi
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"Confirmation required"* ]]
+}
+
+@test "non-interactive mode without selection fails" {
+  run bash "${SCRIPT}" --no-tui --dry-run
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"requires --select or --profile"* ]]
+}
+
+@test "--dry-run --no-tui --select base prints planned actions" {
+  run bash "${SCRIPT}" --dry-run --no-tui --select base --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"DRY-RUN"* ]]
+  [[ "${output}" == *"base: install"* ]]
+  [[ "${output}" == *"Dry-run complete"* ]]
+}
+
+@test "--dry-run does not write production state or apt sources" {
+  local marker="${BATS_TEST_TMPDIR}/marker"
+  : >"${marker}"
+  run bash "${SCRIPT}" --dry-run --no-tui --select base,ops
+  [ "${status}" -eq 0 ]
+  [ ! -f /var/lib/bootstrap-ubuntu/state.json ] || [ /var/lib/bootstrap-ubuntu/state.json -ot "${marker}" ]
+  [ ! -f /etc/apt/sources.list.d/nginx.sources ] || [ /etc/apt/sources.list.d/nginx.sources -ot "${marker}" ]
+}
+
+@test "--profile dev-workstation selects expected modules in dry-run" {
+  run bash "${SCRIPT}" --dry-run --no-tui --profile dev-workstation
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"python:"* ]]
+  [[ "${output}" == *"docker:"* ]]
+  [[ "${output}" == *"ops:"* ]]
+}
+
+@test "toggle state flips module selection" {
+  load_script
+  [ "${MOD_SELECTED[base]}" -eq 1 ]
+  mod_toggle base
+  [ "${MOD_SELECTED[base]}" -eq 0 ]
+  mod_toggle base
+  [ "${MOD_SELECTED[base]}" -eq 1 ]
+}
+
+@test "select all and select none update every module" {
+  load_script
+  mod_select_none
+  local id
+  for id in "${MOD_ORDER[@]}"; do
+    [ "${MOD_SELECTED[${id}]}" -eq 0 ]
+  done
+  mod_select_all
+  for id in "${MOD_ORDER[@]}"; do
+    [ "${MOD_SELECTED[${id}]}" -eq 1 ]
+  done
+}
+
+@test "repo mode cycles AUTO -> DISTRO -> VENDOR -> AUTO" {
+  load_script
+  [ "${MOD_REPO_MODE[nginx]}" = "AUTO" ]
+  mod_cycle_repo nginx
+  [ "${MOD_REPO_MODE[nginx]}" = "DISTRO" ]
+  mod_cycle_repo nginx
+  [ "${MOD_REPO_MODE[nginx]}" = "VENDOR" ]
+  mod_cycle_repo nginx
+  [ "${MOD_REPO_MODE[nginx]}" = "AUTO" ]
+}
+
+@test "preset cycle applies dev module set" {
+  load_script
+  apply_preset dev
+  [ "${MOD_SELECTED[base]}" -eq 1 ]
+  [ "${MOD_SELECTED[python]}" -eq 1 ]
+  [ "${MOD_SELECTED[docker]}" -eq 1 ]
+  [ "${MOD_SELECTED[nginx]}" -eq 0 ]
+  [ "${MOD_SELECTED[mysql]}" -eq 0 ]
+}
+
+@test "repo_ensure_deb822 falls back when vendor probe fails" {
+  load_script
+  DRY_RUN=1
+  OS_CODENAME="noble"
+  OS_ARCH="amd64"
+  RUN_ID="testfallback"
+  export BOOTSTRAP_FORCE_PROBE_FAIL=1
+  local rc=0
+  repo_ensure_deb822 "nginx" "https://nginx.org/packages/ubuntu" "noble" "nginx" \
+    "https://nginx.org/keys/nginx_signing.key" "amd64" || rc=$?
+  [ "${rc}" -eq 2 ]
+  [ "${MOD_REPO_EFFECTIVE[nginx]}" = "DISTRO" ]
+  [ ! -f "${BOOTSTRAP_APT_SOURCES_DIR}/nginx.sources" ]
+}
+
+@test "repo fallback is reported during nginx probe" {
+  load_script
+  DRY_RUN=1
+  OS_CODENAME="noble"
+  OS_ARCH="amd64"
+  SSH_PORT=22
+  MEM_TOTAL_MB=2048
+  MOD_REPO_MODE[nginx]="AUTO"
+  export BOOTSTRAP_FORCE_PROBE_FAIL=1
+  probe_nginx
+  [ "${MOD_REPO_EFFECTIVE[nginx]}" = "DISTRO" ]
+}
+
+@test "write_file_atomic is idempotent for identical content" {
+  load_script
+  DRY_RUN=0
+  IS_ROOT=1
+  RUN_ID="idem1"
+  STATE_DIR="${BOOTSTRAP_STATE_DIR}"
+  BACKUP_DIR="${BOOTSTRAP_BACKUP_DIR}"
+  STATE_FILE="${STATE_DIR}/state.json"
+  RUN_BACKUP_DIR="${BACKUP_DIR}/${RUN_ID}"
+  mkdir -p "${STATE_DIR}" "${RUN_BACKUP_DIR}/files" "${RUN_BACKUP_DIR}/diffs"
+  printf '%s\n' '{"schema":1,"runs":[],"modules":{},"files":[]}' >"${STATE_FILE}"
+
+  local target="${BATS_TEST_TMPDIR}/idem.conf"
+  printf '%s\n' "alpha=1" | write_file_atomic "${target}" "0644"
+  [ -f "${target}" ]
+  local first
+  first="$(cat "${target}")"
+  printf '%s\n' "alpha=1" | write_file_atomic "${target}" "0644"
+  [ "$(cat "${target}")" = "${first}" ]
+  printf '%s\n' "alpha=2" | write_file_atomic "${target}" "0644"
+  [ "$(cat "${target}")" = $'alpha=2' ]
+  [ -d "${RUN_BACKUP_DIR}/files" ]
+}
+
+@test "deb822 sources write is idempotent across two identical runs" {
+  load_script
+  DRY_RUN=0
+  RUN_ID="idem2"
+  STATE_DIR="${BOOTSTRAP_STATE_DIR}"
+  BACKUP_DIR="${BOOTSTRAP_BACKUP_DIR}"
+  STATE_FILE="${STATE_DIR}/state.json"
+  RUN_BACKUP_DIR="${BACKUP_DIR}/${RUN_ID}"
+  APT_SOURCES_DIR="${BOOTSTRAP_APT_SOURCES_DIR}"
+  APT_KEYRING_DIR="${BOOTSTRAP_APT_KEYRING_DIR}"
+  mkdir -p "${STATE_DIR}" "${RUN_BACKUP_DIR}/files" "${RUN_BACKUP_DIR}/diffs"
+  printf '%s\n' '{"schema":1,"runs":[],"modules":{},"files":[]}' >"${STATE_FILE}"
+
+  local content
+  content="$(cat <<'EOF'
+Types: deb
+URIs: https://example.invalid/ubuntu
+Suites: noble
+Components: main
+Architectures: amd64
+Signed-By: /tmp/example.gpg
+EOF
+)"
+  printf '%s\n' "${content}" | write_file_atomic "${APT_SOURCES_DIR}/example.sources" "0644"
+  printf '%s\n' "${content}" | write_file_atomic "${APT_SOURCES_DIR}/example.sources" "0644"
+  local count
+  count="$(grep -c '^Types: deb$' "${APT_SOURCES_DIR}/example.sources")"
+  [ "${count}" -eq 1 ]
+}
+
+@test "--export-profile writes KEY=VALUE selection" {
+  local profile="${BATS_TEST_TMPDIR}/profile.env"
+  run bash "${SCRIPT}" --dry-run --no-tui --select base,ops --export-profile "${profile}"
+  [ "${status}" -eq 0 ]
+  [ -f "${profile}" ]
+  grep -q '^SELECT=base,ops$' "${profile}"
+  grep -q '^THEME=' "${profile}"
+}
+
+@test "drop-in directory can register an extra module" {
+  cat >"${BOOTSTRAP_DROPIN_DIR}/hello.sh" <<'EOF'
+probe_hello() { MOD_STATUS[hello]="PROBE"; }
+plan_hello() { plan_add "hello: drop-in planned"; }
+apply_hello() { log_info "DRY-RUN: hello apply"; }
+verify_hello() { return 0; }
+register_module "hello" "Hello" "test drop-in" 0 probe_hello plan_hello apply_hello verify_hello
+EOF
+  chmod 0644 "${BOOTSTRAP_DROPIN_DIR}/hello.sh"
+  run bash "${SCRIPT}" --dry-run --no-tui --select hello
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"hello: drop-in planned"* ]]
+}

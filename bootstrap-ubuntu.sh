@@ -1,0 +1,2150 @@
+#!/usr/bin/env bash
+# bootstrap-ubuntu.sh — Ubuntu LTS bootstrap with a BBS-style ANSI/CP437 CLI.
+# Single-file entrypoint. Source-safe for tests when BOOTSTRAP_TESTING=1.
+#
+# SPDX-License-Identifier: MIT
+
+## === SECTION 00: CONFIG & GLOBALS ===
+
+BOOTSTRAP_VERSION="1.0.0"
+BOOTSTRAP_NAME="bootstrap-ubuntu"
+
+# Production paths (override with BOOTSTRAP_* for tests and staged runs).
+STATE_DIR="${BOOTSTRAP_STATE_DIR:-/var/lib/bootstrap-ubuntu}"
+BACKUP_DIR="${BOOTSTRAP_BACKUP_DIR:-/var/backups/bootstrap-ubuntu}"
+LOG_DIR="${BOOTSTRAP_LOG_DIR:-/var/log/bootstrap-ubuntu}"
+DROPIN_DIR="${BOOTSTRAP_DROPIN_DIR:-/etc/bootstrap-ubuntu/modules.d}"
+LOCK_FILE="${BOOTSTRAP_LOCK_FILE:-/run/lock/bootstrap-ubuntu.lock}"
+
+STATE_FILE=""
+RUN_ID=""
+RUN_BACKUP_DIR=""
+LOG_FILE=""
+DIFF_DIR=""
+
+# CLI defaults
+MODE_TUI="auto"
+DRY_RUN=0
+CHECK_UPDATES=0
+REFRESH_APT=0
+THEME="amber"
+PROFILE=""
+ROLLBACK_TS=""
+ASSUME_YES=0
+SELECT_CSV=""
+EXPORT_PROFILE_PATH=""
+IMPORT_PROFILE_PATH=""
+SHOW_HELP=0
+APT_UPDATED=0
+CURRENT_MODULE=""
+TUI_ACTIVE=0
+TUI_CURSOR=0
+TUI_LOG_LINES=()
+LOCK_FD_OPEN=0
+PRESET_NAME=""
+INTERRUPT_MARKED=0
+
+# Resolved environment
+OS_ID=""
+OS_ID_LIKE=""
+OS_CODENAME=""
+OS_PRETTY=""
+OS_ARCH=""
+OS_VERSION_ID=""
+TARGET_USER=""
+TARGET_HOME=""
+TARGET_GROUP=""
+SSH_PORT="22"
+HOST_NAME=""
+HOST_IP=""
+MEM_TOTAL_MB=0
+DISK_FREE_MB=0
+IS_ROOT=0
+HAS_COLOR=0
+HAS_UNICODE=0
+TERM_COLS=80
+TERM_ROWS=24
+APT_KEYRING_DIR="${BOOTSTRAP_APT_KEYRING_DIR:-/etc/apt/keyrings}"
+APT_SOURCES_DIR="${BOOTSTRAP_APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
+
+# Probe knobs (tests shorten these)
+PROBE_TIMEOUT="${BOOTSTRAP_PROBE_TIMEOUT:-8}"
+PROBE_RETRIES="${BOOTSTRAP_PROBE_RETRIES:-3}"
+
+# Module registry
+declare -ga MOD_ORDER=()
+declare -gA MOD_TITLE=()
+declare -gA MOD_DESC=()
+declare -gA MOD_DEFAULT=()
+declare -gA MOD_REPO_MODE=()
+declare -gA MOD_PRESET=()
+declare -gA MOD_STATUS=()
+declare -gA MOD_SELECTED=()
+declare -gA MOD_PROBE=()
+declare -gA MOD_PLAN=()
+declare -gA MOD_APPLY=()
+declare -gA MOD_VERIFY=()
+declare -gA MOD_REPO_EFFECTIVE=()
+
+# Plan / review buffers
+declare -ga PLAN_LINES=()
+declare -gA POLICY_INSTALLED=()
+declare -gA POLICY_CANDIDATE=()
+
+# Theme palettes (ANSI SGR)
+declare -gA THEME_ACCENT=()
+declare -gA THEME_DIM=()
+declare -gA THEME_OK=()
+declare -gA THEME_WARN=()
+declare -gA THEME_FAIL=()
+THEME_ACCENT[amber]=$'\033[38;5;214m'
+THEME_DIM[amber]=$'\033[38;5;136m'
+THEME_OK[amber]=$'\033[38;5;148m'
+THEME_WARN[amber]=$'\033[38;5;220m'
+THEME_FAIL[amber]=$'\033[38;5;196m'
+THEME_ACCENT[cyan]=$'\033[38;5;51m'
+THEME_DIM[cyan]=$'\033[38;5;30m'
+THEME_OK[cyan]=$'\033[38;5;48m'
+THEME_WARN[cyan]=$'\033[38;5;87m'
+THEME_FAIL[cyan]=$'\033[38;5;203m'
+THEME_ACCENT[green]=$'\033[38;5;46m'
+THEME_DIM[green]=$'\033[38;5;28m'
+THEME_OK[green]=$'\033[38;5;82m'
+THEME_WARN[green]=$'\033[38;5;118m'
+THEME_FAIL[green]=$'\033[38;5;196m'
+THEME_ACCENT[mono]=''
+THEME_DIM[mono]=''
+THEME_OK[mono]=''
+THEME_WARN[mono]=''
+THEME_FAIL[mono]=''
+
+SGR_RESET=$'\033[0m'
+SGR_BOLD=$'\033[1m'
+SGR_REV=$'\033[7m'
+
+# Box drawing (UTF-8 vs ASCII fallback filled by tui_probe_caps)
+BOX_TL='+' BOX_TR='+' BOX_BL='+' BOX_BR='+' BOX_H='-' BOX_V='|'
+BOX_ML='+' BOX_MR='+'
+
+bootstrap_script_is_sourced() {
+  [[ "${BASH_SOURCE[0]}" != "$0" ]]
+}
+
+bootstrap_init_runtime() {
+  if [[ "${BOOTSTRAP_TESTING:-0}" != "1" ]]; then
+    set -euo pipefail
+  fi
+  IFS=$'\n\t'
+  export DEBIAN_FRONTEND=noninteractive
+  umask 022
+  STATE_FILE="${STATE_DIR}/state.json"
+}
+
+## === SECTION 10: GUARDRAILS & PREFLIGHT ===
+
+join_args() {
+  local out="" arg
+  for arg in "$@"; do
+    if [[ -n "${out}" ]]; then
+      out+=" ${arg}"
+    else
+      out="${arg}"
+    fi
+  done
+  printf '%s' "${out}"
+}
+
+log() {
+  local level="$1"
+  shift
+  local ts msg line
+  ts="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+  msg="$(join_args "$@")"
+  line="[${ts}] [${level}] ${msg}"
+  if [[ -n "${LOG_FILE}" && "${DRY_RUN}" -eq 0 ]]; then
+    mkdir -p "$(dirname "${LOG_FILE}")" 2>/dev/null || true
+    printf '%s\n' "${line}" >>"${LOG_FILE}" 2>/dev/null || true
+  elif [[ -n "${LOG_FILE}" && "${DRY_RUN}" -eq 1 && -d "$(dirname "${LOG_FILE}")" ]]; then
+    printf '%s\n' "${line}" >>"${LOG_FILE}" 2>/dev/null || true
+  fi
+  if [[ "${TUI_ACTIVE}" -eq 1 ]]; then
+    TUI_LOG_LINES+=("${level}: ${msg}")
+    if ((${#TUI_LOG_LINES[@]} > 200)); then
+      TUI_LOG_LINES=("${TUI_LOG_LINES[@]: -200}")
+    fi
+  else
+    printf '%s\n' "${line}"
+  fi
+}
+
+log_info() { log "INFO" "$@"; }
+log_warn() { log "WARN" "$@"; }
+log_error() { log "ERROR" "$@"; }
+
+die() {
+  log_error "$@"
+  printf 'bootstrap-ubuntu: %s\n' "$(join_args "$@")" >&2
+  exit 1
+}
+
+have_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+is_tty() {
+  [[ -t 0 && -t 1 ]]
+}
+
+require_bash5() {
+  if ((BASH_VERSINFO[0] < 5)); then
+    die "Bash 5+ is required (found ${BASH_VERSION})"
+  fi
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "${s}"
+}
+
+ensure_optional_tools() {
+  local missing=()
+  local tool
+  for tool in jq curl tput; do
+    if ! have_cmd "${tool}"; then
+      missing+=("${tool}")
+    fi
+  done
+  if ((${#missing[@]} == 0)); then
+    return 0
+  fi
+  log_warn "Missing optional tools: ${missing[*]}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: would install ${missing[*]} if privileges allow"
+    return 0
+  fi
+  if [[ "${IS_ROOT}" -eq 1 ]] && have_cmd apt-get; then
+    log_info "Installing missing tools: ${missing[*]}"
+    apt-get update -y >/dev/null
+    apt-get install -y --no-install-recommends "${missing[@]}" >/dev/null || {
+      log_warn "Could not install all optional tools; continuing in degraded mode"
+    }
+  else
+    log_warn "Continuing without: ${missing[*]}"
+  fi
+}
+
+detect_os() {
+  OS_ID=""
+  OS_ID_LIKE=""
+  OS_CODENAME=""
+  OS_PRETTY=""
+  OS_VERSION_ID=""
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    OS_ID="${ID:-}"
+    OS_ID_LIKE="${ID_LIKE:-}"
+    OS_PRETTY="${PRETTY_NAME:-}"
+    OS_VERSION_ID="${VERSION_ID:-unknown}"
+    if [[ -n "${UBUNTU_CODENAME:-}" ]]; then
+      OS_CODENAME="${UBUNTU_CODENAME}"
+    else
+      OS_CODENAME="${VERSION_CODENAME:-}"
+    fi
+  fi
+  if [[ -z "${OS_CODENAME}" ]] && have_cmd lsb_release; then
+    OS_CODENAME="$(lsb_release -cs 2>/dev/null || true)"
+  fi
+  if [[ -z "${OS_CODENAME}" ]]; then
+    die "Unable to detect OS codename from /etc/os-release or lsb_release"
+  fi
+  local like=" ${OS_ID} ${OS_ID_LIKE} "
+  if [[ "${like}" != *" ubuntu "* && "${OS_ID}" != "ubuntu" ]]; then
+    if [[ "${like}" == *" debian "* ]]; then
+      log_warn "Non-Ubuntu derivative detected (${OS_PRETTY:-unknown}); continuing with Ubuntu codename ${OS_CODENAME}"
+    else
+      die "This script targets Ubuntu LTS and derivatives (detected ID=${OS_ID:-unknown})"
+    fi
+  fi
+  case "${OS_CODENAME}" in
+    noble | resolute)
+      log_info "Detected supported LTS ${OS_VERSION_ID} (${OS_CODENAME})"
+      ;;
+    *)
+      log_warn "Codename '${OS_CODENAME}' is not noble/resolute; vendor repos will be probed and may fall back to distro packages"
+      ;;
+  esac
+}
+
+detect_arch() {
+  if have_cmd dpkg; then
+    OS_ARCH="$(dpkg --print-architecture)"
+  else
+    OS_ARCH="$(uname -m)"
+    case "${OS_ARCH}" in
+      x86_64) OS_ARCH="amd64" ;;
+      aarch64) OS_ARCH="arm64" ;;
+    esac
+  fi
+  log_info "Architecture: ${OS_ARCH}"
+}
+
+detect_resources() {
+  local mem_kb disk_kb
+  mem_kb="$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+  MEM_TOTAL_MB=$((mem_kb / 1024))
+  disk_kb="$(df -Pk / | awk 'NR==2 {print $4}')"
+  DISK_FREE_MB=$((disk_kb / 1024))
+  HOST_NAME="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+  HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  if [[ -z "${HOST_IP}" ]]; then
+    HOST_IP="n/a"
+  fi
+  log_info "RAM: ${MEM_TOTAL_MB} MiB  disk free on /: ${DISK_FREE_MB} MiB  ip: ${HOST_IP}"
+  if ((MEM_TOTAL_MB > 0 && MEM_TOTAL_MB < 512)); then
+    log_warn "Less than 512 MiB RAM; MySQL and Docker modules may be unstable"
+  fi
+  if ((DISK_FREE_MB < 1024)); then
+    die "Less than 1 GiB free on / (${DISK_FREE_MB} MiB); aborting"
+  fi
+}
+
+resolve_target_user() {
+  IS_ROOT=0
+  if [[ "$(id -u)" -eq 0 ]]; then
+    IS_ROOT=1
+  fi
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    TARGET_USER="${SUDO_USER}"
+  elif [[ "${IS_ROOT}" -eq 1 ]]; then
+    TARGET_USER="${BOOTSTRAP_TARGET_USER:-root}"
+    if [[ "${TARGET_USER}" == "root" ]]; then
+      log_warn "Running as root with empty SUDO_USER; user-scoped Python tooling will target /root"
+    fi
+  else
+    TARGET_USER="$(id -un)"
+    log_warn "Not running as root; TARGET_USER=${TARGET_USER}. System mutations require sudo/root unless --dry-run"
+  fi
+  TARGET_HOME="$(getent passwd "${TARGET_USER}" | awk -F: '{print $6}')"
+  TARGET_GROUP="$(id -gn "${TARGET_USER}" 2>/dev/null || echo "${TARGET_USER}")"
+  if [[ -z "${TARGET_HOME}" ]]; then
+    TARGET_HOME="/home/${TARGET_USER}"
+  fi
+  log_info "Target user: ${TARGET_USER} home=${TARGET_HOME}"
+}
+
+detect_ssh_port() {
+  local port=""
+  if have_cmd sshd; then
+    port="$(sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print $2; exit}')"
+  fi
+  if [[ -z "${port}" && -r /etc/ssh/sshd_config ]]; then
+    port="$(awk 'tolower($1)=="port" && $2 ~ /^[0-9]+$/ {print $2; exit}' /etc/ssh/sshd_config)"
+  fi
+  if [[ -z "${port}" ]]; then
+    port="22"
+  fi
+  SSH_PORT="${port}"
+  log_info "Detected SSH port: ${SSH_PORT}"
+}
+
+acquire_lock() {
+  local lockdir
+  lockdir="$(dirname "${LOCK_FILE}")"
+  if [[ "${DRY_RUN}" -eq 1 && "${IS_ROOT}" -eq 0 ]]; then
+    LOCK_FILE="${BOOTSTRAP_LOCK_FILE:-${TMPDIR:-/tmp}/bootstrap-ubuntu.lock}"
+    lockdir="$(dirname "${LOCK_FILE}")"
+  fi
+  mkdir -p "${lockdir}" 2>/dev/null || true
+  if [[ ! -d "${lockdir}" || ! -w "${lockdir}" ]]; then
+    LOCK_FILE="${TMPDIR:-/tmp}/bootstrap-ubuntu.lock"
+  fi
+  exec 9>"${LOCK_FILE}"
+  LOCK_FD_OPEN=1
+  if ! flock -n 9; then
+    die "Another ${BOOTSTRAP_NAME} process holds ${LOCK_FILE}"
+  fi
+  log_info "Acquired lock ${LOCK_FILE}"
+}
+
+release_lock() {
+  if [[ "${LOCK_FD_OPEN}" -eq 1 ]]; then
+    flock -u 9 2>/dev/null || true
+    exec 9>&- || true
+    LOCK_FD_OPEN=0
+  fi
+}
+
+require_root_for_mutation() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ "${IS_ROOT}" -ne 1 ]]; then
+    die "Root privileges are required for system changes (re-run with sudo, or use --dry-run)"
+  fi
+}
+
+preflight() {
+  log_info "Phase PREFLIGHT"
+  require_bash5
+  detect_os
+  detect_arch
+  detect_resources
+  resolve_target_user
+  detect_ssh_port
+  ensure_optional_tools
+  tui_probe_caps
+  if [[ "${DRY_RUN}" -eq 0 && "${IS_ROOT}" -eq 0 && -z "${ROLLBACK_TS}" && -z "${EXPORT_PROFILE_PATH}" ]]; then
+    if [[ -z "${SHOW_HELP}" || "${SHOW_HELP}" -eq 0 ]]; then
+      log_warn "Preflight: not root; apply/verify will refuse unless --dry-run"
+    fi
+  fi
+}
+
+## === SECTION 20: BBS / ANSI TUI ENGINE ===
+
+tui_probe_caps() {
+  HAS_COLOR=0
+  HAS_UNICODE=0
+  TERM_COLS=80
+  TERM_ROWS=24
+  if [[ -n "${NO_COLOR:-}" || "${THEME}" == "mono" || "${TERM:-dumb}" == "dumb" ]]; then
+    HAS_COLOR=0
+  elif [[ -t 1 ]]; then
+    HAS_COLOR=1
+  fi
+  if have_cmd tput && [[ -t 1 ]]; then
+    TERM_COLS="$(tput cols 2>/dev/null || echo 80)"
+    TERM_ROWS="$(tput lines 2>/dev/null || echo 24)"
+  fi
+  local charmap=""
+  if have_cmd locale; then
+    charmap="$(locale charmap 2>/dev/null || true)"
+  fi
+  if [[ "${charmap}" == "UTF-8" || "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" == *"UTF-8"* || "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" == *"utf8"* ]]; then
+    HAS_UNICODE=1
+    BOX_TL='┌' BOX_TR='┐' BOX_BL='└' BOX_BR='┘' BOX_H='─' BOX_V='│'
+    BOX_ML='├' BOX_MR='┤'
+  else
+    HAS_UNICODE=0
+    log_info "UTF-8 box drawing unavailable; using ASCII fallback"
+    BOX_TL='+' BOX_TR='+' BOX_BL='+' BOX_BR='+' BOX_H='-' BOX_V='|'
+    BOX_ML='+' BOX_MR='+'
+  fi
+}
+
+tui_color() {
+  local kind="$1"
+  if [[ "${HAS_COLOR}" -eq 0 ]]; then
+    printf ''
+    return 0
+  fi
+  case "${kind}" in
+    accent) printf '%s' "${THEME_ACCENT[${THEME}]:-}" ;;
+    dim) printf '%s' "${THEME_DIM[${THEME}]:-}" ;;
+    ok) printf '%s' "${THEME_OK[${THEME}]:-}" ;;
+    warn) printf '%s' "${THEME_WARN[${THEME}]:-}" ;;
+    fail) printf '%s' "${THEME_FAIL[${THEME}]:-}" ;;
+    reset) printf '%s' "${SGR_RESET}" ;;
+    bold) printf '%s' "${SGR_BOLD}" ;;
+    rev) printf '%s' "${SGR_REV}" ;;
+    *) printf '' ;;
+  esac
+}
+
+tui_restore() {
+  if [[ "${TUI_ACTIVE}" -eq 1 ]]; then
+    if have_cmd tput; then
+      tput cnorm 2>/dev/null || true
+      tput rmcup 2>/dev/null || true
+    else
+      printf '\033[?25h\033[?1049l'
+    fi
+    if have_cmd stty && [[ -t 0 ]]; then
+      stty sane 2>/dev/null || true
+    fi
+    TUI_ACTIVE=0
+  fi
+}
+
+tui_enter() {
+  if have_cmd tput; then
+    tput smcup 2>/dev/null || printf '\033[?1049h'
+    tput civis 2>/dev/null || printf '\033[?25l'
+  else
+    printf '\033[?1049h\033[?25l'
+  fi
+  TUI_ACTIVE=1
+}
+
+tui_hline() {
+  local width="$1"
+  local i
+  local out=""
+  for ((i = 0; i < width; i++)); do
+    out+="${BOX_H}"
+  done
+  printf '%s' "${out}"
+}
+
+tui_pad() {
+  local text="$1"
+  local width="$2"
+  local len=${#text}
+  if ((len >= width)); then
+    printf '%s' "${text:0:width}"
+    return 0
+  fi
+  printf '%s' "${text}"
+  local i
+  for ((i = len; i < width; i++)); do
+    printf ' '
+  done
+}
+
+tui_status_badge() {
+  local st="${1:-WAIT}"
+  printf '%-4s' "${st}"
+}
+
+tui_draw_header() {
+  local width=$((TERM_COLS - 1))
+  ((width < 60)) && width=60
+  local inner=$((width - 2))
+  local accent dim reset
+  accent="$(tui_color accent)"
+  dim="$(tui_color dim)"
+  reset="$(tui_color reset)"
+  local mode_badge="TUI"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    mode_badge="DRY-RUN"
+  fi
+  printf '%s%s%s%s%s\n' "${accent}" "${BOX_TL}" "$(tui_hline "${inner}")" "${BOX_TR}" "${reset}"
+  local title charset="ascii"
+  if [[ "${HAS_UNICODE}" -eq 1 ]]; then
+    charset="utf8"
+  fi
+  title="$(printf ' %s %s  host=%s  %s  ip=%s  ram=%sM  mode=%s  theme=%s  %s' \
+    "${BOOTSTRAP_NAME}" "${BOOTSTRAP_VERSION}" "${HOST_NAME}" "${OS_CODENAME}" \
+    "${HOST_IP}" "${MEM_TOTAL_MB}" "${mode_badge}" "${THEME}" "${charset}")"
+  printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
+  tui_pad "${title}" "${inner}"
+  printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
+  printf '%s%s%s%s%s\n' "${dim}" "${BOX_ML}" "$(tui_hline "${inner}")" "${BOX_MR}" "${reset}"
+}
+
+tui_draw_modules() {
+  local width=$((TERM_COLS - 1))
+  ((width < 60)) && width=60
+  local inner=$((width - 2))
+  local accent dim reset ok
+  accent="$(tui_color accent)"
+  dim="$(tui_color dim)"
+  reset="$(tui_color reset)"
+  ok="$(tui_color ok)"
+  local idx=0
+  local id mark repo status line badge
+  for id in "${MOD_ORDER[@]}"; do
+    mark='[ ]'
+    if [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]]; then
+      mark='[X]'
+    fi
+    repo="${MOD_REPO_MODE[${id}]:-AUTO}"
+    status="${MOD_STATUS[${id}]:-WAIT}"
+    badge="$(tui_status_badge "${status}")"
+    line="$(printf ' %s %-8s %-28s %s  %-6s  %s' \
+      "${mark}" "${id}" "${MOD_TITLE[${id}]:-}" "${badge}" "${repo}" "${MOD_DESC[${id}]:-}")"
+    printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
+    if [[ "${idx}" -eq "${TUI_CURSOR}" ]]; then
+      printf '%s' "$(tui_color rev)"
+      tui_pad "${line}" "${inner}"
+      printf '%s' "${reset}"
+    else
+      if [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]]; then
+        printf '%s' "${ok}"
+      else
+        printf '%s' "${dim}"
+      fi
+      tui_pad "${line}" "${inner}"
+      printf '%s' "${reset}"
+    fi
+    printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
+    idx=$((idx + 1))
+  done
+}
+
+tui_draw_log() {
+  local width=$((TERM_COLS - 1))
+  ((width < 60)) && width=60
+  local inner=$((width - 2))
+  local accent dim reset
+  accent="$(tui_color accent)"
+  dim="$(tui_color dim)"
+  reset="$(tui_color reset)"
+  printf '%s%s%s%s%s\n' "${dim}" "${BOX_ML}" "$(tui_hline "${inner}")" "${BOX_MR}" "${reset}"
+  local max_log=$((TERM_ROWS - ${#MOD_ORDER[@]} - 10))
+  ((max_log < 4)) && max_log=4
+  local start=0
+  if ((${#TUI_LOG_LINES[@]} > max_log)); then
+    start=$((${#TUI_LOG_LINES[@]} - max_log))
+  fi
+  local i line
+  for ((i = start; i < start + max_log; i++)); do
+    line=""
+    if ((i < ${#TUI_LOG_LINES[@]})); then
+      line=" ${TUI_LOG_LINES[${i}]}"
+    fi
+    printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
+    tui_pad "${line}" "${inner}"
+    printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
+  done
+  printf '%s%s%s%s%s\n' "${accent}" "${BOX_BL}" "$(tui_hline "${inner}")" "${BOX_BR}" "${reset}"
+  printf '%s up/down j/k  space toggle  m repo  p preset  a all  n none  d preview  enter confirm  q quit%s\n' \
+    "${dim}" "${reset}"
+}
+
+tui_redraw() {
+  if have_cmd tput; then
+    tput cup 0 0 2>/dev/null || printf '\033[H'
+  else
+    printf '\033[H'
+  fi
+  tui_draw_header
+  tui_draw_modules
+  tui_draw_log
+}
+
+tui_read_key() {
+  local key="" seq=""
+  local old_ifs="${IFS}"
+  IFS=
+  if ! read -rsn1 key; then
+    IFS="${old_ifs}"
+    printf 'q'
+    return 0
+  fi
+  if [[ "${key}" == $'\x1b' ]]; then
+    read -rsn2 -t 0.08 seq || true
+    key="${key}${seq}"
+  fi
+  IFS="${old_ifs}"
+  printf '%s' "${key}"
+}
+
+mod_index_of() {
+  local want="$1"
+  local i=0
+  local id
+  for id in "${MOD_ORDER[@]}"; do
+    if [[ "${id}" == "${want}" ]]; then
+      printf '%s' "${i}"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+mod_id_at() {
+  local idx="$1"
+  printf '%s' "${MOD_ORDER[${idx}]}"
+}
+
+mod_toggle() {
+  local id="$1"
+  if [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]]; then
+    MOD_SELECTED["${id}"]=0
+  else
+    MOD_SELECTED["${id}"]=1
+  fi
+}
+
+mod_select_all() {
+  local id
+  for id in "${MOD_ORDER[@]}"; do
+    MOD_SELECTED["${id}"]=1
+  done
+}
+
+mod_select_none() {
+  local id
+  for id in "${MOD_ORDER[@]}"; do
+    MOD_SELECTED["${id}"]=0
+  done
+}
+
+mod_cycle_repo() {
+  local id="$1"
+  local cur="${MOD_REPO_MODE[${id}]:-AUTO}"
+  case "${cur}" in
+    AUTO) MOD_REPO_MODE["${id}"]="DISTRO" ;;
+    DISTRO) MOD_REPO_MODE["${id}"]="VENDOR" ;;
+    *) MOD_REPO_MODE["${id}"]="AUTO" ;;
+  esac
+}
+
+apply_preset() {
+  local name="$1"
+  PRESET_NAME="${name}"
+  mod_select_none
+  case "${name}" in
+    dev)
+      MOD_SELECTED[base]=1
+      MOD_SELECTED[python]=1
+      MOD_SELECTED[docker]=1
+      MOD_SELECTED[ops]=1
+      ;;
+    edge)
+      MOD_SELECTED[base]=1
+      MOD_SELECTED[nginx]=1
+      MOD_SELECTED[ops]=1
+      ;;
+    db)
+      MOD_SELECTED[base]=1
+      MOD_SELECTED[mysql]=1
+      MOD_SELECTED[ops]=1
+      ;;
+    *)
+      PRESET_NAME=""
+      ;;
+  esac
+  local id
+  for id in "${MOD_ORDER[@]}"; do
+    MOD_PRESET["${id}"]="${PRESET_NAME}"
+  done
+}
+
+mod_cycle_preset() {
+  case "${PRESET_NAME}" in
+    "") apply_preset "dev" ;;
+    dev) apply_preset "edge" ;;
+    edge) apply_preset "db" ;;
+    *)
+      PRESET_NAME=""
+      apply_profile_defaults
+      ;;
+  esac
+}
+
+apply_profile_defaults() {
+  local id
+  for id in "${MOD_ORDER[@]}"; do
+    MOD_SELECTED["${id}"]="${MOD_DEFAULT[${id}]:-0}"
+  done
+}
+
+apply_named_profile() {
+  local name="$1"
+  PROFILE="${name}"
+  case "${name}" in
+    dev-workstation) apply_preset "dev" ;;
+    edge-proxy) apply_preset "edge" ;;
+    db-node) apply_preset "db" ;;
+    homelab)
+      PRESET_NAME="homelab"
+      mod_select_none
+      MOD_SELECTED[base]=1
+      MOD_SELECTED[python]=1
+      MOD_SELECTED[nginx]=1
+      MOD_SELECTED[docker]=1
+      MOD_SELECTED[ops]=1
+      ;;
+    *)
+      die "Unknown profile '${name}' (dev-workstation|edge-proxy|db-node|homelab)"
+      ;;
+  esac
+}
+
+apply_select_csv() {
+  local csv="$1"
+  local -a parts=()
+  local part id found
+  mod_select_none
+  IFS=',' read -r -a parts <<<"${csv}"
+  for part in "${parts[@]}"; do
+    part="${part#"${part%%[![:space:]]*}"}"
+    part="${part%"${part##*[![:space:]]}"}"
+    [[ -z "${part}" ]] && continue
+    found=0
+    for id in "${MOD_ORDER[@]}"; do
+      if [[ "${id}" == "${part}" ]]; then
+        MOD_SELECTED["${id}"]=1
+        found=1
+        break
+      fi
+    done
+    if [[ "${found}" -eq 0 ]]; then
+      die "Unknown module in --select: ${part}"
+    fi
+  done
+}
+
+selected_modules() {
+  local id
+  for id in "${MOD_ORDER[@]}"; do
+    if [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]]; then
+      printf '%s\n' "${id}"
+    fi
+  done
+}
+
+tui_preview_plan() {
+  PLAN_LINES=()
+  build_plan
+  TUI_LOG_LINES+=("---- planned actions ----")
+  local line
+  for line in "${PLAN_LINES[@]}"; do
+    TUI_LOG_LINES+=("${line}")
+  done
+}
+
+tui_select_loop() {
+  local key id
+  tui_enter
+  tui_redraw
+  while true; do
+    key="$(tui_read_key)"
+    id="$(mod_id_at "${TUI_CURSOR}")"
+    TUI_CURSOR="$(mod_index_of "${id}")"
+    case "${key}" in
+      $'\x1b[A' | k | K)
+        if ((TUI_CURSOR > 0)); then
+          TUI_CURSOR=$((TUI_CURSOR - 1))
+        fi
+        ;;
+      $'\x1b[B' | j | J)
+        if ((TUI_CURSOR < ${#MOD_ORDER[@]} - 1)); then
+          TUI_CURSOR=$((TUI_CURSOR + 1))
+        fi
+        ;;
+      ' ')
+        mod_toggle "${id}"
+        ;;
+      m | M)
+        mod_cycle_repo "${id}"
+        TUI_LOG_LINES+=("repo ${id} -> ${MOD_REPO_MODE[${id}]}")
+        ;;
+      p | P)
+        mod_cycle_preset
+        TUI_LOG_LINES+=("preset -> ${PRESET_NAME:-defaults}")
+        ;;
+      a | A)
+        mod_select_all
+        ;;
+      n | N)
+        mod_select_none
+        ;;
+      d | D)
+        tui_preview_plan
+        ;;
+      '' | $'\n' | $'\r')
+        tui_restore
+        return 0
+        ;;
+      q | Q)
+        tui_restore
+        die "Aborted by operator"
+        ;;
+    esac
+    tui_redraw
+  done
+}
+
+want_tui() {
+  case "${MODE_TUI}" in
+    yes) return 0 ;;
+    no) return 1 ;;
+    *)
+      if is_tty && [[ "${TERM:-dumb}" != "dumb" ]]; then
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+}
+
+## === SECTION 30: STATE, BACKUP & ROLLBACK LEDGER ===
+
+state_init() {
+  RUN_ID="${BOOTSTRAP_RUN_ID:-$(date -u +'%Y%m%dT%H%M%SZ')}"
+  RUN_BACKUP_DIR="${BACKUP_DIR}/${RUN_ID}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    DIFF_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bootstrap-ubuntu-diff.XXXXXX")"
+    LOG_FILE="${DIFF_DIR}/run.log"
+    log_info "DRY-RUN: state/backup writes disabled (diff dir ${DIFF_DIR})"
+    return 0
+  fi
+  if ! mkdir -p "${STATE_DIR}" "${BACKUP_DIR}" "${LOG_DIR}" "${RUN_BACKUP_DIR}/files" "${RUN_BACKUP_DIR}/diffs"; then
+    die "Cannot create state/backup/log directories (need root or BOOTSTRAP_* overrides)"
+  fi
+  LOG_FILE="${LOG_DIR}/${RUN_ID}.log"
+  : >>"${LOG_FILE}"
+  if [[ ! -f "${STATE_FILE}" ]]; then
+    printf '%s\n' '{"schema":1,"runs":[],"modules":{},"files":[]}' >"${STATE_FILE}"
+  fi
+  log_info "State ledger ${STATE_FILE} run_id=${RUN_ID}"
+}
+
+state_write_raw() {
+  local content="$1"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp "${STATE_DIR}/state.XXXXXX")"
+  printf '%s\n' "${content}" >"${tmp}"
+  mv -f "${tmp}" "${STATE_FILE}"
+}
+
+state_read_raw() {
+  if [[ -f "${STATE_FILE}" ]]; then
+    cat "${STATE_FILE}"
+  else
+    printf '%s\n' '{"schema":1,"runs":[],"modules":{},"files":[]}'
+  fi
+}
+
+state_set_module() {
+  local id="$1"
+  local status="$2"
+  MOD_STATUS["${id}"]="${status}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    return 0
+  fi
+  if have_cmd jq; then
+    local tmp now
+    now="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+    tmp="$(mktemp "${STATE_DIR}/state.XXXXXX")"
+    jq --arg id "${id}" --arg st "${status}" --arg run "${RUN_ID}" --arg now "${now}" \
+      '.modules[$id] = {status:$st, run_id:$run, updated:$now}' \
+      "${STATE_FILE}" >"${tmp}"
+    mv -f "${tmp}" "${STATE_FILE}"
+  else
+    local raw
+    raw="$(state_read_raw)"
+    state_write_raw "${raw}"
+    printf '%s=%s\n' "$(json_escape "${id}")" "$(json_escape "${status}")" >>"${STATE_DIR}/modules.env"
+    log_warn "jq unavailable; wrote ${id}=${status} to modules.env"
+  fi
+}
+
+state_get_module() {
+  local id="$1"
+  if [[ -n "${MOD_STATUS[${id}]:-}" ]]; then
+    printf '%s' "${MOD_STATUS[${id}]}"
+    return 0
+  fi
+  if [[ -f "${STATE_FILE}" ]] && have_cmd jq; then
+    jq -r --arg id "${id}" '.modules[$id].status // "WAIT"' "${STATE_FILE}"
+    return 0
+  fi
+  printf 'WAIT'
+}
+
+state_record_file() {
+  local path="$1"
+  local backup="$2"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    return 0
+  fi
+  if have_cmd jq && [[ -f "${STATE_FILE}" ]]; then
+    local tmp
+    tmp="$(mktemp "${STATE_DIR}/state.XXXXXX")"
+    jq --arg path "${path}" --arg backup "${backup}" --arg run "${RUN_ID}" \
+      '.files += [{path:$path, backup:$backup, run_id:$run}]' \
+      "${STATE_FILE}" >"${tmp}"
+    mv -f "${tmp}" "${STATE_FILE}"
+  fi
+}
+
+backup_file() {
+  local path="$1"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: backup ${path}"
+    return 0
+  fi
+  if [[ ! -e "${path}" ]]; then
+    return 0
+  fi
+  mkdir -p "${RUN_BACKUP_DIR}/files"
+  local dest="${RUN_BACKUP_DIR}/files${path}"
+  mkdir -p "$(dirname "${dest}")"
+  cp -a "${path}" "${dest}"
+  state_record_file "${path}" "${dest}"
+  log_info "Backed up ${path} -> ${dest}"
+}
+
+write_file_atomic() {
+  local path="$1"
+  local mode="$2"
+  local tmp_new
+  tmp_new="$(mktemp "${TMPDIR:-/tmp}/bootstrap-ubuntu-new.XXXXXX")"
+  cat >"${tmp_new}"
+  if [[ -f "${path}" ]] && cmp -s "${path}" "${tmp_new}"; then
+    log_info "Unchanged ${path} (idempotent skip)"
+    rm -f "${tmp_new}"
+    return 0
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: write ${path} mode ${mode}"
+    if [[ -f "${path}" ]]; then
+      diff -u "${path}" "${tmp_new}" || true
+    else
+      printf 'DRY-RUN: new file %s\n' "${path}"
+      cat "${tmp_new}"
+    fi
+    if [[ -n "${DIFF_DIR}" ]]; then
+      local diff_name
+      diff_name="$(printf '%s' "${path}" | tr '/' '_')"
+      if [[ -f "${path}" ]]; then
+        diff -u "${path}" "${tmp_new}" >"${DIFF_DIR}/${diff_name}.diff" || true
+      else
+        cp "${tmp_new}" "${DIFF_DIR}/${diff_name}.new"
+      fi
+    fi
+    rm -f "${tmp_new}"
+    return 0
+  fi
+  backup_file "${path}"
+  mkdir -p "$(dirname "${path}")"
+  local tmp_dest
+  tmp_dest="$(mktemp "$(dirname "${path}")/.bootstrap-ubuntu.XXXXXX")"
+  cat "${tmp_new}" >"${tmp_dest}"
+  chmod "${mode}" "${tmp_dest}"
+  if [[ -f "${path}" ]]; then
+    mkdir -p "${RUN_BACKUP_DIR}/diffs"
+    local diff_name
+    diff_name="$(printf '%s' "${path}" | tr '/' '_')"
+    diff -u "${path}" "${tmp_new}" >"${RUN_BACKUP_DIR}/diffs/${diff_name}.diff" || true
+  fi
+  mv -f "${tmp_dest}" "${path}"
+  rm -f "${tmp_new}"
+  log_info "Wrote ${path} mode ${mode}"
+}
+
+rollback_run() {
+  local ts="$1"
+  local src="${BACKUP_DIR}/${ts}/files"
+  if [[ ! -d "${src}" ]]; then
+    die "No backup tree for timestamp ${ts} under ${BACKUP_DIR}"
+  fi
+  log_info "Phase ROLLBACK ${ts}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: would restore files from ${src}"
+    find "${src}" -type f -print
+    return 0
+  fi
+  require_root_for_mutation
+  local file rel dest
+  while IFS= read -r file; do
+    rel="${file#"${src}"}"
+    dest="${rel}"
+    mkdir -p "$(dirname "${dest}")"
+    if [[ -e "${dest}" ]]; then
+      backup_file "${dest}"
+    fi
+    cp -a "${file}" "${dest}"
+    log_info "Restored ${dest}"
+  done < <(find "${src}" -type f)
+  log_info "Rollback ${ts} complete"
+}
+
+export_profile() {
+  local path="$1"
+  local id selected=""
+  for id in "${MOD_ORDER[@]}"; do
+    if [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]]; then
+      if [[ -n "${selected}" ]]; then
+        selected+=","
+      fi
+      selected+="${id}"
+    fi
+  done
+  {
+    printf 'PROFILE=%s\n' "${PROFILE}"
+    printf 'THEME=%s\n' "${THEME}"
+    printf 'SELECT=%s\n' "${selected}"
+    printf 'PRESET=%s\n' "${PRESET_NAME}"
+    for id in "${MOD_ORDER[@]}"; do
+      printf 'REPO_MODE_%s=%s\n' "${id}" "${MOD_REPO_MODE[${id}]:-AUTO}"
+    done
+  } >"${path}"
+  log_info "Exported profile to ${path}"
+}
+
+import_profile() {
+  local path="$1"
+  if [[ ! -f "${path}" ]]; then
+    die "Profile not found: ${path}"
+  fi
+  local line key val
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "${key}" in
+      PROFILE)
+        if [[ -n "${val}" ]]; then
+          apply_named_profile "${val}"
+        fi
+        ;;
+      THEME)
+        THEME="${val}"
+        ;;
+      SELECT)
+        if [[ -n "${val}" ]]; then
+          apply_select_csv "${val}"
+        fi
+        ;;
+      PRESET)
+        PRESET_NAME="${val}"
+        ;;
+      REPO_MODE_*)
+        local mid="${key#REPO_MODE_}"
+        MOD_REPO_MODE["${mid}"]="${val}"
+        ;;
+    esac
+  done <"${path}"
+  log_info "Imported profile from ${path}"
+}
+
+## === SECTION 40: REPOSITORY INTELLIGENCE ENGINE ===
+
+repo_apt_update() {
+  if [[ "${APT_UPDATED}" -eq 1 && "${REFRESH_APT}" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: apt-get update"
+    APT_UPDATED=1
+    return 0
+  fi
+  log_info "Running apt-get update"
+  apt-get update -y
+  APT_UPDATED=1
+}
+
+repo_policy_info() {
+  local pkg="$1"
+  local out installed candidate
+  out="$(apt-cache policy "${pkg}" 2>/dev/null || true)"
+  installed="$(printf '%s\n' "${out}" | awk '/Installed:/ {print $2; exit}')"
+  candidate="$(printf '%s\n' "${out}" | awk '/Candidate:/ {print $2; exit}')"
+  [[ -z "${installed}" ]] && installed="(none)"
+  [[ -z "${candidate}" ]] && candidate="(none)"
+  POLICY_INSTALLED["${pkg}"]="${installed}"
+  POLICY_CANDIDATE["${pkg}"]="${candidate}"
+  printf 'installed=%s candidate=%s\n' "${POLICY_INSTALLED[${pkg}]}" "${POLICY_CANDIDATE[${pkg}]}"
+}
+
+repo_probe_url() {
+  local url="$1"
+  local timeout="${2:-${PROBE_TIMEOUT}}"
+  local attempt
+  if [[ "${BOOTSTRAP_FORCE_PROBE_FAIL:-0}" == "1" ]]; then
+    return 1
+  fi
+  if ! have_cmd curl; then
+    log_warn "curl missing; cannot probe ${url}"
+    return 1
+  fi
+  for ((attempt = 1; attempt <= PROBE_RETRIES; attempt++)); do
+    if curl -fsSIL --max-time "${timeout}" -o /dev/null "${url}"; then
+      return 0
+    fi
+    if curl -fsSL --max-time "${timeout}" -r 0-0 -o /dev/null "${url}"; then
+      return 0
+    fi
+    if ((attempt < PROBE_RETRIES)); then
+      sleep 1
+    fi
+  done
+  return 1
+}
+
+repo_install_keyring() {
+  local name="$1"
+  local key_src="$2"
+  local dest="${APT_KEYRING_DIR}/${name}.gpg"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: install keyring ${dest} from ${key_src}"
+    return 0
+  fi
+  mkdir -p "${APT_KEYRING_DIR}"
+  local tmp raw
+  tmp="$(mktemp "${TMPDIR:-/tmp}/bootstrap-key.XXXXXX")"
+  raw="$(mktemp "${TMPDIR:-/tmp}/bootstrap-keyraw.XXXXXX")"
+  if [[ -f "${key_src}" ]]; then
+    cat "${key_src}" >"${raw}"
+  else
+    curl -fsSL --max-time 20 "${key_src}" -o "${raw}"
+  fi
+  if grep -q "BEGIN PGP" "${raw}"; then
+    gpg --dearmor --yes -o "${tmp}" "${raw}"
+  else
+    cat "${raw}" >"${tmp}"
+  fi
+  if have_cmd gpg; then
+    gpg --show-keys "${tmp}" >/dev/null 2>&1 || gpg --list-packets "${tmp}" >/dev/null
+  fi
+  if [[ -f "${dest}" ]] && cmp -s "${tmp}" "${dest}"; then
+    log_info "Keyring ${dest} already current"
+    rm -f "${tmp}" "${raw}"
+    return 0
+  fi
+  backup_file "${dest}"
+  install -m 0644 "${tmp}" "${dest}"
+  rm -f "${tmp}" "${raw}"
+  log_info "Installed keyring ${dest}"
+}
+
+repo_detect_conflict() {
+  local name="$1"
+  local uris="$2"
+  local file
+  if [[ ! -d "${APT_SOURCES_DIR}" ]]; then
+    return 0
+  fi
+  for file in "${APT_SOURCES_DIR}"/*; do
+    [[ -e "${file}" ]] || continue
+    if [[ "$(basename "${file}")" == "${name}.sources" ]]; then
+      continue
+    fi
+    if grep -Fq "${uris}" "${file}" 2>/dev/null; then
+      log_warn "Possible repo conflict: ${file} already references ${uris}"
+    fi
+  done
+}
+
+repo_ensure_deb822() {
+  local name="$1"
+  local uris="$2"
+  local suites="$3"
+  local components="$4"
+  local keyring_url_or_path="$5"
+  local arch="$6"
+  local sources_path="${APT_SOURCES_DIR}/${name}.sources"
+  local release_url="${uris%/}/dists/${suites}/Release"
+  local content
+
+  repo_detect_conflict "${name}" "${uris}"
+
+  if have_cmd apt-mark; then
+    local held
+    held="$(apt-mark showhold 2>/dev/null || true)"
+    if [[ -n "${held}" ]]; then
+      log_info "Held packages: ${held//$'\n'/ }"
+    fi
+  fi
+
+  if ! repo_probe_url "${release_url}" "${PROBE_TIMEOUT}"; then
+    log_warn "Vendor suite ${suites} not available at ${release_url}; falling back to distro packages"
+    MOD_REPO_EFFECTIVE["${name}"]="DISTRO"
+    return 2
+  fi
+
+  content="$(cat <<EOF
+# Managed by bootstrap-ubuntu (${RUN_ID:-pending}). Do not duplicate.
+Types: deb
+URIs: ${uris}
+Suites: ${suites}
+Components: ${components}
+Architectures: ${arch}
+Signed-By: ${APT_KEYRING_DIR}/${name}.gpg
+EOF
+)"
+  repo_install_keyring "${name}" "${keyring_url_or_path}"
+  printf '%s\n' "${content}" | write_file_atomic "${sources_path}" "0644"
+  MOD_REPO_EFFECTIVE["${name}"]="VENDOR"
+  return 0
+}
+
+port_in_use() {
+  local port="$1"
+  if have_cmd ss; then
+    ss -lnt "( sport = :${port} )" 2>/dev/null | awk 'NR>1 {found=1} END {exit found?0:1}'
+    return $?
+  fi
+  local hex file
+  hex="$(printf '%04X' "${port}")"
+  for file in /proc/net/tcp /proc/net/tcp6; do
+    [[ -r "${file}" ]] || continue
+    if awk -v h="${hex}" 'NR>1 {split($2,a,":"); if (toupper(a[2])==h && $4=="0A") found=1} END {exit found?0:1}' "${file}"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+pkg_install() {
+  repo_apt_update
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: apt-get install -y --no-install-recommends $(join_args "$@")"
+    return 0
+  fi
+  apt-get install -y --no-install-recommends "$@"
+}
+
+run_cmd() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: $(join_args "$@")"
+    return 0
+  fi
+  log_info "+ $(join_args "$@")"
+  "$@"
+}
+
+run_as_target() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN as ${TARGET_USER}: $(join_args "$@")"
+    return 0
+  fi
+  if [[ "$(id -un)" == "${TARGET_USER}" ]]; then
+    "$@"
+  else
+    sudo -u "${TARGET_USER}" -H -- "$@"
+  fi
+}
+
+## === SECTION 50: MODULE REGISTRY & DISPATCHER ===
+
+register_module() {
+  local id="$1"
+  local title="$2"
+  local desc="$3"
+  local default_on="$4"
+  local probe_fn="$5"
+  local plan_fn="$6"
+  local apply_fn="$7"
+  local verify_fn="$8"
+  local existing=0
+  local cur
+  for cur in "${MOD_ORDER[@]}"; do
+    if [[ "${cur}" == "${id}" ]]; then
+      existing=1
+      break
+    fi
+  done
+  if [[ "${existing}" -eq 0 ]]; then
+    MOD_ORDER+=("${id}")
+  fi
+  MOD_TITLE["${id}"]="${title}"
+  MOD_DESC["${id}"]="${desc}"
+  MOD_DEFAULT["${id}"]="${default_on}"
+  MOD_SELECTED["${id}"]="${default_on}"
+  MOD_REPO_MODE["${id}"]="${MOD_REPO_MODE[${id}]:-AUTO}"
+  MOD_PRESET["${id}"]="${MOD_PRESET[${id}]:-}"
+  MOD_STATUS["${id}"]="WAIT"
+  MOD_PROBE["${id}"]="${probe_fn}"
+  MOD_PLAN["${id}"]="${plan_fn}"
+  MOD_APPLY["${id}"]="${apply_fn}"
+  MOD_VERIFY["${id}"]="${verify_fn}"
+  MOD_REPO_EFFECTIVE["${id}"]="AUTO"
+}
+
+plan_add() {
+  PLAN_LINES+=("$*")
+}
+
+# --- base ---
+
+probe_base() {
+  MOD_STATUS[base]="PROBE"
+  repo_policy_info "ufw" >/dev/null || true
+  repo_policy_info "fail2ban" >/dev/null || true
+  if port_in_use "${SSH_PORT}"; then
+    log_info "SSH port ${SSH_PORT} is listening"
+  else
+    log_warn "SSH port ${SSH_PORT} does not appear to be listening"
+  fi
+}
+
+plan_base() {
+  plan_add "base: install ca-certificates curl gnupg jq unzip ufw fail2ban unattended-upgrades"
+  plan_add "base: ufw allow ${SSH_PORT}/tcp then enable ufw"
+  plan_add "base: enable fail2ban sshd jail and unattended-upgrades"
+}
+
+apply_base() {
+  pkg_install ca-certificates curl gnupg jq unzip ufw fail2ban unattended-upgrades
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: ufw allow ${SSH_PORT}/tcp"
+    log_info "DRY-RUN: verify SSH allow before ufw --force enable"
+    log_info "DRY-RUN: write fail2ban jail and unattended-upgrades periodic config"
+    return 0
+  fi
+  ufw allow "${SSH_PORT}/tcp" comment "bootstrap-ubuntu ssh" || true
+  if ! ufw status | grep -Eq "(${SSH_PORT}/tcp|${SSH_PORT}).*ALLOW" && ! ufw show added | grep -q "${SSH_PORT}"; then
+    die "Refusing to enable ufw: SSH port ${SSH_PORT} is not allowed"
+  fi
+  ufw --force enable
+  if ! ufw status | grep -q "Status: active"; then
+    die "ufw failed to become active"
+  fi
+  printf '%s\n' "[sshd]
+enabled = true
+port = ${SSH_PORT}
+" | write_file_atomic "/etc/fail2ban/jail.d/bootstrap-sshd.local" "0644"
+  printf '%s\n' 'APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+' | write_file_atomic "/etc/apt/apt.conf.d/20auto-upgrades" "0644"
+  run_cmd systemctl enable --now fail2ban
+  run_cmd systemctl enable --now unattended-upgrades || true
+}
+
+verify_base() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify base"
+    return 0
+  fi
+  have_cmd ufw
+  have_cmd fail2ban-client
+  ufw status | grep -q "Status: active"
+}
+
+# --- python ---
+
+probe_python() {
+  MOD_STATUS[python]="PROBE"
+  repo_policy_info "python3-venv" >/dev/null || true
+  repo_policy_info "python3-dev" >/dev/null || true
+}
+
+plan_python() {
+  plan_add "python: install build-essential python3-venv python3-dev pkg-config git"
+  plan_add "python: install uv and pyenv into ${TARGET_HOME} owned by ${TARGET_USER} (never sudo pip)"
+}
+
+apply_python() {
+  pkg_install build-essential python3-venv python3-dev pkg-config git curl ca-certificates
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: install uv for ${TARGET_USER} via official installer into ${TARGET_HOME}"
+    log_info "DRY-RUN: clone pyenv into ${TARGET_HOME}/.pyenv"
+    return 0
+  fi
+  if [[ ! -x "${TARGET_HOME}/.local/bin/uv" ]]; then
+    local installer
+    installer="$(mktemp "${TMPDIR:-/tmp}/uv-install.XXXXXX")"
+    curl -fsSL "https://astral.sh/uv/install.sh" -o "${installer}"
+    chmod 0755 "${installer}"
+    chown "${TARGET_USER}:${TARGET_GROUP}" "${installer}" || true
+    run_as_target env UV_INSTALL_DIR="${TARGET_HOME}/.local/bin" sh "${installer}"
+    rm -f "${installer}"
+  else
+    log_info "uv already present for ${TARGET_USER}"
+  fi
+  if [[ ! -d "${TARGET_HOME}/.pyenv" ]]; then
+    run_as_target git clone --depth 1 https://github.com/pyenv/pyenv.git "${TARGET_HOME}/.pyenv"
+  else
+    log_info "pyenv already present at ${TARGET_HOME}/.pyenv"
+  fi
+  local bashrc="${TARGET_HOME}/.bashrc"
+  if [[ -f "${bashrc}" ]] && ! grep -q 'bootstrap-ubuntu pyenv' "${bashrc}"; then
+    backup_file "${bashrc}"
+    {
+      cat "${bashrc}"
+      printf '\n# bootstrap-ubuntu pyenv\n'
+      printf 'export PYENV_ROOT="%s/.pyenv"\n' "${TARGET_HOME}"
+      # Literal PATH snippet written into the target user's bashrc.
+      # shellcheck disable=SC2016
+      printf 'command -v pyenv >/dev/null || export PATH="%s"\n' '$PYENV_ROOT/bin:$PATH'
+    } | write_file_atomic "${bashrc}" "0644"
+    chown "${TARGET_USER}:${TARGET_GROUP}" "${bashrc}" || true
+  fi
+}
+
+verify_python() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify python"
+    return 0
+  fi
+  have_cmd python3
+  python3 -m venv --help >/dev/null
+  [[ -x "${TARGET_HOME}/.local/bin/uv" || -d "${TARGET_HOME}/.pyenv" ]]
+}
+
+# --- nginx ---
+
+nginx_vendor_or_distro() {
+  local mode="${MOD_REPO_MODE[nginx]:-AUTO}"
+  if [[ "${mode}" == "DISTRO" ]]; then
+    MOD_REPO_EFFECTIVE[nginx]="DISTRO"
+    return 0
+  fi
+  local rc=0
+  repo_ensure_deb822 "nginx" "https://nginx.org/packages/ubuntu" "${OS_CODENAME}" "nginx" \
+    "https://nginx.org/keys/nginx_signing.key" "${OS_ARCH}" || rc=$?
+  if [[ "${rc}" -eq 2 ]]; then
+    if [[ "${mode}" == "VENDOR" ]]; then
+      die "nginx vendor repo requested but suite ${OS_CODENAME} is unavailable"
+    fi
+    log_warn "nginx: using distro package"
+    MOD_REPO_EFFECTIVE[nginx]="DISTRO"
+  elif [[ "${rc}" -ne 0 ]]; then
+    return "${rc}"
+  fi
+}
+
+probe_nginx() {
+  MOD_STATUS[nginx]="PROBE"
+  local mode="${MOD_REPO_MODE[nginx]:-AUTO}"
+  if [[ "${mode}" == "DISTRO" ]]; then
+    log_info "nginx repo mode DISTRO"
+    MOD_REPO_EFFECTIVE[nginx]="DISTRO"
+  else
+    local release="https://nginx.org/packages/ubuntu/dists/${OS_CODENAME}/Release"
+    if repo_probe_url "${release}" "${PROBE_TIMEOUT}"; then
+      log_info "nginx vendor suite ${OS_CODENAME} is reachable"
+      MOD_REPO_EFFECTIVE[nginx]="VENDOR"
+    else
+      log_warn "nginx vendor suite ${OS_CODENAME} missing; AUTO will fall back to distro"
+      MOD_REPO_EFFECTIVE[nginx]="DISTRO"
+      if [[ "${mode}" == "VENDOR" ]]; then
+        log_error "VENDOR mode set but nginx suite is unavailable"
+      fi
+    fi
+  fi
+  if port_in_use 80; then
+    log_warn "Port 80 already in use"
+  fi
+  repo_policy_info "nginx" >/dev/null || true
+}
+
+plan_nginx() {
+  plan_add "nginx: repo mode ${MOD_REPO_MODE[nginx]:-AUTO} effective ${MOD_REPO_EFFECTIVE[nginx]:-AUTO}"
+  plan_add "nginx: install nginx, drop /etc/nginx/conf.d/bootstrap-hardening.conf, nginx -t then reload"
+}
+
+apply_nginx() {
+  nginx_vendor_or_distro
+  repo_apt_update
+  pkg_install nginx
+  printf '%s\n' '# Managed by bootstrap-ubuntu
+server_tokens off;
+add_header X-Frame-Options SAMEORIGIN always;
+add_header X-Content-Type-Options nosniff always;
+add_header Referrer-Policy no-referrer-when-downgrade always;
+' | write_file_atomic "/etc/nginx/conf.d/bootstrap-hardening.conf" "0644"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: nginx -t && systemctl reload nginx"
+    return 0
+  fi
+  nginx -t
+  systemctl enable nginx
+  systemctl reload nginx || systemctl restart nginx
+}
+
+verify_nginx() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify nginx"
+    return 0
+  fi
+  nginx -t
+  systemctl is-active --quiet nginx
+}
+
+# --- mysql ---
+
+mysql_buffer_pool_mb() {
+  local pool
+  pool=$((MEM_TOTAL_MB / 4))
+  if ((pool < 128)); then
+    pool=128
+  fi
+  if ((pool > 2048)); then
+    pool=2048
+  fi
+  printf '%s' "${pool}"
+}
+
+probe_mysql() {
+  MOD_STATUS[mysql]="PROBE"
+  repo_policy_info "mysql-server" >/dev/null || true
+  if port_in_use 3306; then
+    log_warn "Port 3306 already in use"
+  fi
+}
+
+plan_mysql() {
+  local pool
+  pool="$(mysql_buffer_pool_mb)"
+  plan_add "mysql: install mysql-server"
+  plan_add "mysql: write /etc/mysql/conf.d/z-bootstrap.cnf utf8mb4 innodb_buffer_pool_size=${pool}M"
+}
+
+apply_mysql() {
+  pkg_install mysql-server
+  local pool
+  pool="$(mysql_buffer_pool_mb)"
+  printf '%s\n' "# Managed by bootstrap-ubuntu
+[mysqld]
+character-set-server = utf8mb4
+collation-server = utf8mb4_unicode_ci
+innodb_buffer_pool_size = ${pool}M
+innodb_log_file_size = 128M
+max_connections = 100
+skip_name_resolve = ON
+" | write_file_atomic "/etc/mysql/conf.d/z-bootstrap.cnf" "0644"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: systemctl enable --now mysql && mysqladmin ping"
+    return 0
+  fi
+  systemctl enable --now mysql
+}
+
+verify_mysql() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify mysql"
+    return 0
+  fi
+  systemctl is-active --quiet mysql
+  mysqladmin ping --silent
+}
+
+# --- docker ---
+
+docker_vendor_or_distro() {
+  local mode="${MOD_REPO_MODE[docker]:-AUTO}"
+  if [[ "${mode}" == "DISTRO" ]]; then
+    MOD_REPO_EFFECTIVE[docker]="DISTRO"
+    return 0
+  fi
+  local rc=0
+  repo_ensure_deb822 "docker" "https://download.docker.com/linux/ubuntu" "${OS_CODENAME}" "stable" \
+    "https://download.docker.com/linux/ubuntu/gpg" "${OS_ARCH}" || rc=$?
+  if [[ "${rc}" -eq 2 ]]; then
+    if [[ "${mode}" == "VENDOR" ]]; then
+      die "docker vendor repo requested but suite ${OS_CODENAME} is unavailable"
+    fi
+    log_warn "docker: using distro packages docker.io"
+    MOD_REPO_EFFECTIVE[docker]="DISTRO"
+  elif [[ "${rc}" -ne 0 ]]; then
+    return "${rc}"
+  fi
+}
+
+probe_docker() {
+  MOD_STATUS[docker]="PROBE"
+  local mode="${MOD_REPO_MODE[docker]:-AUTO}"
+  if [[ "${mode}" == "DISTRO" ]]; then
+    MOD_REPO_EFFECTIVE[docker]="DISTRO"
+    log_info "docker repo mode DISTRO"
+  else
+    local release="https://download.docker.com/linux/ubuntu/dists/${OS_CODENAME}/Release"
+    if repo_probe_url "${release}" "${PROBE_TIMEOUT}"; then
+      log_info "docker vendor suite ${OS_CODENAME} is reachable"
+      MOD_REPO_EFFECTIVE[docker]="VENDOR"
+    else
+      log_warn "docker vendor suite ${OS_CODENAME} missing; AUTO will fall back to distro"
+      MOD_REPO_EFFECTIVE[docker]="DISTRO"
+    fi
+  fi
+  repo_policy_info "docker-ce" >/dev/null || true
+}
+
+plan_docker() {
+  plan_add "docker: repo mode ${MOD_REPO_MODE[docker]:-AUTO} effective ${MOD_REPO_EFFECTIVE[docker]:-AUTO}"
+  plan_add "docker: install engine + compose, add ${TARGET_USER} to docker group, daemon log rotation"
+}
+
+apply_docker() {
+  docker_vendor_or_distro
+  repo_apt_update
+  if [[ "${MOD_REPO_EFFECTIVE[docker]}" == "DISTRO" ]]; then
+    pkg_install docker.io docker-compose-v2
+  else
+    pkg_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  fi
+  local daemon_json="/etc/docker/daemon.json"
+  local desired
+  desired="$(cat <<'EOF'
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+EOF
+)"
+  if [[ -f "${daemon_json}" ]] && have_cmd jq; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log_info "DRY-RUN: merge docker log rotation into ${daemon_json}"
+    else
+      local merged
+      merged="$(jq '. + {"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}' "${daemon_json}")"
+      printf '%s\n' "${merged}" | write_file_atomic "${daemon_json}" "0644"
+    fi
+  else
+    printf '%s\n' "${desired}" | write_file_atomic "${daemon_json}" "0644"
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: usermod -aG docker ${TARGET_USER}"
+    log_info "DRY-RUN: systemctl enable --now docker"
+    return 0
+  fi
+  if [[ "${TARGET_USER}" != "root" ]]; then
+    if ! id -nG "${TARGET_USER}" | grep -qw docker; then
+      usermod -aG docker "${TARGET_USER}"
+    fi
+  fi
+  systemctl enable --now docker
+}
+
+verify_docker() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify docker"
+    return 0
+  fi
+  systemctl is-active --quiet docker
+  docker info >/dev/null
+}
+
+# --- ops ---
+
+probe_ops() {
+  MOD_STATUS[ops]="PROBE"
+  if [[ -d /etc/logrotate.d ]]; then
+    log_info "logrotate.d present"
+  else
+    log_warn "logrotate.d missing"
+  fi
+}
+
+plan_ops() {
+  plan_add "ops: write /etc/systemd/journald.conf.d/bootstrap.conf SystemMaxUse=200M"
+  plan_add "ops: verify logrotate and emit post-run summary"
+}
+
+apply_ops() {
+  printf '%s\n' "# Managed by bootstrap-ubuntu
+[Journal]
+SystemMaxUse=200M
+RuntimeMaxUse=100M
+" | write_file_atomic "/etc/systemd/journald.conf.d/bootstrap.conf" "0644"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: systemctl restart systemd-journald"
+    log_info "DRY-RUN: logrotate -d /etc/logrotate.conf"
+    return 0
+  fi
+  systemctl restart systemd-journald || true
+  if have_cmd logrotate; then
+    logrotate -d /etc/logrotate.conf >/dev/null 2>&1 || log_warn "logrotate debug check reported issues"
+  fi
+}
+
+verify_ops() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify ops"
+    return 0
+  fi
+  [[ -f /etc/systemd/journald.conf.d/bootstrap.conf ]]
+}
+
+init_builtin_modules() {
+  MOD_ORDER=()
+  register_module "base" "Base hardening" "certs curl gnupg ufw fail2ban unattended" 1 \
+    probe_base plan_base apply_base verify_base
+  register_module "python" "Python toolchain" "venv headers uv pyenv for target user" 1 \
+    probe_python plan_python apply_python verify_python
+  register_module "nginx" "Nginx" "deb822 vendor repo with distro fallback" 0 \
+    probe_nginx plan_nginx apply_nginx verify_nginx
+  register_module "mysql" "MySQL" "mysql-server conservative InnoDB tuning" 0 \
+    probe_mysql plan_mysql apply_mysql verify_mysql
+  register_module "docker" "Docker CE" "deb822 vendor repo with distro fallback" 0 \
+    probe_docker plan_docker apply_docker verify_docker
+  register_module "ops" "Ops hygiene" "journald limits logrotate summary" 1 \
+    probe_ops plan_ops apply_ops verify_ops
+}
+
+dispatch_modules() {
+  local phase="$1"
+  local id fn rc
+  for id in "${MOD_ORDER[@]}"; do
+    [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]] || continue
+    CURRENT_MODULE="${id}"
+    case "${phase}" in
+      probe) fn="${MOD_PROBE[${id}]}" ;;
+      plan) fn="${MOD_PLAN[${id}]}" ;;
+      apply) fn="${MOD_APPLY[${id}]}" ;;
+      verify) fn="${MOD_VERIFY[${id}]}" ;;
+      *) die "Unknown dispatch phase ${phase}" ;;
+    esac
+    MOD_STATUS["${id}"]="$(printf '%s' "${phase}" | tr '[:lower:]' '[:upper:]')"
+    if [[ "${phase}" == "probe" ]]; then
+      MOD_STATUS["${id}"]="PROBE"
+    elif [[ "${phase}" == "apply" ]]; then
+      MOD_STATUS["${id}"]="RUN"
+    fi
+    log_info "Module ${id} phase ${phase}"
+    rc=0
+    "${fn}" || rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+      MOD_STATUS["${id}"]="FAIL"
+      state_set_module "${id}" "FAIL"
+      CURRENT_MODULE=""
+      die "Module ${id} failed during ${phase}"
+    fi
+    if [[ "${phase}" == "verify" ]]; then
+      MOD_STATUS["${id}"]="OK"
+      state_set_module "${id}" "OK"
+    elif [[ "${phase}" == "probe" ]]; then
+      MOD_STATUS["${id}"]="WAIT"
+    fi
+  done
+  CURRENT_MODULE=""
+}
+
+## === SECTION 60: OPTIONAL DROP-IN LOADER ===
+
+load_dropins() {
+  if [[ ! -d "${DROPIN_DIR}" ]]; then
+    log_info "No drop-in directory at ${DROPIN_DIR}"
+    return 0
+  fi
+  local file mode owner
+  local found=0
+  for file in "${DROPIN_DIR}"/*.sh; do
+    [[ -e "${file}" ]] || continue
+    found=1
+    mode="$(stat -c '%a' "${file}" 2>/dev/null || echo 000)"
+    owner="$(stat -c '%U' "${file}" 2>/dev/null || echo unknown)"
+    if [[ "${mode}" =~ [2367]$ ]]; then
+      log_warn "Skipping world-writable drop-in ${file} (mode ${mode})"
+      continue
+    fi
+    if [[ "${owner}" != "root" && "${IS_ROOT}" -eq 1 ]]; then
+      log_warn "Drop-in ${file} is owned by ${owner}; loading anyway after permission check"
+    fi
+    log_info "Loading drop-in ${file}"
+    # shellcheck disable=SC1090
+    . "${file}"
+  done
+  if [[ "${found}" -eq 0 ]]; then
+    log_info "Drop-in directory ${DROPIN_DIR} has no *.sh modules"
+  fi
+}
+
+## === SECTION 70: CLI PARSER & ORCHESTRATOR ===
+
+usage() {
+  cat <<EOF
+${BOOTSTRAP_NAME} ${BOOTSTRAP_VERSION} — Ubuntu LTS bootstrap (BBS/ANSI CLI)
+
+Usage: sudo ./bootstrap-ubuntu.sh [options]
+
+Selection:
+  --tui                      Force interactive BBS checklist
+  --no-tui                   Disable TUI (CI/SSH without TTY)
+  --select <m1,m2,...>       Comma-separated modules: base,python,nginx,mysql,docker,ops
+  --profile <name>           dev-workstation | edge-proxy | db-node | homelab
+  --theme <name>             amber | cyan | green | mono
+  --yes                      Confirm apply without a prompt (required with --no-tui)
+
+Safety:
+  --dry-run                  Print planned actions; no system mutations
+  --check-updates            Show installed vs candidate versions
+  --refresh                  Force apt-get update even if already cached this run
+  --rollback <timestamp>     Restore files from /var/backups/bootstrap-ubuntu/<timestamp>
+  --export-profile <path>    Write KEY=VALUE profile
+  --import-profile <path>    Read KEY=VALUE profile
+
+Paths:
+  --dropin-dir <path>        Override /etc/bootstrap-ubuntu/modules.d
+  --log-dir <path>           Override /var/log/bootstrap-ubuntu
+  -h, --help                 Show this help
+
+TUI keys: Up/Down j/k, Space toggle, m repo AUTO/DISTRO/VENDOR, p preset dev/edge/db,
+          a all, n none, d preview, Enter confirm, q quit
+EOF
+}
+
+parse_cli() {
+  while (($# > 0)); do
+    case "$1" in
+      --tui)
+        MODE_TUI="yes"
+        ;;
+      --no-tui)
+        MODE_TUI="no"
+        ;;
+      --select)
+        shift
+        [[ $# -gt 0 ]] || die "--select requires a value"
+        SELECT_CSV="$1"
+        ;;
+      --profile)
+        shift
+        [[ $# -gt 0 ]] || die "--profile requires a value"
+        PROFILE="$1"
+        ;;
+      --theme)
+        shift
+        [[ $# -gt 0 ]] || die "--theme requires a value"
+        THEME="$1"
+        case "${THEME}" in
+          amber | cyan | green | mono) ;;
+          *) die "Unknown theme '${THEME}'" ;;
+        esac
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        ;;
+      --check-updates)
+        CHECK_UPDATES=1
+        ;;
+      --refresh)
+        REFRESH_APT=1
+        ;;
+      --export-profile)
+        shift
+        [[ $# -gt 0 ]] || die "--export-profile requires a path"
+        EXPORT_PROFILE_PATH="$1"
+        ;;
+      --import-profile)
+        shift
+        [[ $# -gt 0 ]] || die "--import-profile requires a path"
+        IMPORT_PROFILE_PATH="$1"
+        ;;
+      --rollback)
+        shift
+        [[ $# -gt 0 ]] || die "--rollback requires a timestamp"
+        ROLLBACK_TS="$1"
+        ;;
+      --dropin-dir)
+        shift
+        [[ $# -gt 0 ]] || die "--dropin-dir requires a path"
+        DROPIN_DIR="$1"
+        ;;
+      --log-dir)
+        shift
+        [[ $# -gt 0 ]] || die "--log-dir requires a path"
+        LOG_DIR="$1"
+        ;;
+      --yes)
+        ASSUME_YES=1
+        ;;
+      -h | --help)
+        SHOW_HELP=1
+        ;;
+      *)
+        die "Unknown argument: $1"
+        ;;
+    esac
+    shift
+  done
+}
+
+cleanup() {
+  local rc=$?
+  tui_restore
+  release_lock
+  if [[ -n "${DIFF_DIR}" && -d "${DIFF_DIR}" && "${BOOTSTRAP_KEEP_DIFF:-0}" != "1" ]]; then
+    rm -rf "${DIFF_DIR}"
+  fi
+  return "${rc}"
+}
+
+on_interrupt() {
+  local sig="$1"
+  if [[ "${INTERRUPT_MARKED}" -eq 0 ]]; then
+    INTERRUPT_MARKED=1
+    log_error "Interrupted by ${sig}"
+    if [[ -n "${CURRENT_MODULE}" ]]; then
+      MOD_STATUS["${CURRENT_MODULE}"]="FAIL"
+      state_set_module "${CURRENT_MODULE}" "FAIL" || true
+    fi
+    if [[ -n "${LOG_FILE}" ]]; then
+      printf 'Interrupted. Log: %s\n' "${LOG_FILE}" >&2
+    fi
+  fi
+  tui_restore
+  release_lock
+  exit 130
+}
+
+install_traps() {
+  trap 'cleanup' EXIT
+  trap 'on_interrupt SIGINT' INT
+  trap 'on_interrupt SIGTERM' TERM
+}
+
+build_plan() {
+  PLAN_LINES=()
+  local id fn
+  for id in "${MOD_ORDER[@]}"; do
+    if [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]]; then
+      fn="${MOD_PLAN[${id}]}"
+      "${fn}"
+    else
+      MOD_STATUS["${id}"]="SKIP"
+    fi
+  done
+}
+
+print_plan() {
+  local line
+  printf 'Planned actions (%s):\n' "$([[ ${DRY_RUN} -eq 1 ]] && echo dry-run || echo apply)"
+  for line in "${PLAN_LINES[@]}"; do
+    printf '  - %s\n' "${line}"
+  done
+}
+
+check_updates_report() {
+  log_info "Phase CHECK-UPDATES"
+  local id pkg
+  local -a pkgs=()
+  for id in "${MOD_ORDER[@]}"; do
+    [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]] || continue
+    case "${id}" in
+      base) pkgs=(ca-certificates curl gnupg jq unzip ufw fail2ban unattended-upgrades) ;;
+      python) pkgs=(build-essential python3-venv python3-dev pkg-config) ;;
+      nginx) pkgs=(nginx) ;;
+      mysql) pkgs=(mysql-server) ;;
+      docker) pkgs=(docker-ce docker.io) ;;
+      ops) pkgs=(logrotate) ;;
+      *) pkgs=() ;;
+    esac
+    for pkg in "${pkgs[@]}"; do
+      printf '%s %s: %s\n' "${id}" "${pkg}" "$(repo_policy_info "${pkg}")"
+    done
+  done
+}
+
+confirm_review() {
+  print_plan
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skipping confirmation"
+    return 0
+  fi
+  if [[ "${ASSUME_YES}" -eq 1 ]]; then
+    return 0
+  fi
+  if want_tui; then
+    printf 'Apply these changes? [y/N] '
+    local ans=""
+    read -r ans || true
+    case "${ans}" in
+      y | Y | yes | YES) return 0 ;;
+      *) die "Aborted at review" ;;
+    esac
+  fi
+  die "Confirmation required: re-run with --yes (non-interactive) or use the TUI"
+}
+
+select_phase() {
+  log_info "Phase SELECT"
+  if [[ -n "${IMPORT_PROFILE_PATH}" ]]; then
+    import_profile "${IMPORT_PROFILE_PATH}"
+  fi
+  if [[ -n "${PROFILE}" && -z "${IMPORT_PROFILE_PATH}" ]]; then
+    apply_named_profile "${PROFILE}"
+  fi
+  if [[ -n "${SELECT_CSV}" ]]; then
+    apply_select_csv "${SELECT_CSV}"
+  fi
+  if want_tui; then
+    if ! is_tty; then
+      die "--tui requires a TTY"
+    fi
+    tui_select_loop
+  else
+    if [[ -z "${SELECT_CSV}" && -z "${PROFILE}" && -z "${IMPORT_PROFILE_PATH}" ]]; then
+      die "Non-interactive mode requires --select or --profile (or --import-profile)"
+    fi
+  fi
+  local selected
+  selected="$(selected_modules || true)"
+  if [[ -z "${selected}" ]]; then
+    die "No modules selected"
+  fi
+  log_info "Selected modules: ${selected//$'\n'/,}"
+}
+
+report_phase() {
+  log_info "Phase REPORT"
+  local id
+  printf '\n=== bootstrap-ubuntu summary run_id=%s ===\n' "${RUN_ID}"
+  for id in "${MOD_ORDER[@]}"; do
+    printf '  %-8s selected=%s status=%s repo=%s\n' \
+      "${id}" "${MOD_SELECTED[${id}]:-0}" "$(state_get_module "${id}")" "${MOD_REPO_MODE[${id}]:-AUTO}"
+  done
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf 'Dry-run complete. No system files were modified.\n'
+  else
+    printf 'Log: %s\n' "${LOG_FILE}"
+    printf 'Backups: %s\n' "${RUN_BACKUP_DIR}"
+    printf 'State: %s\n' "${STATE_FILE}"
+  fi
+}
+
+main() {
+  bootstrap_init_runtime
+  parse_cli "$@"
+  if [[ "${SHOW_HELP}" -eq 1 ]]; then
+    usage
+    return 0
+  fi
+  install_traps
+  init_builtin_modules
+  if [[ -n "${ROLLBACK_TS}" ]]; then
+    resolve_target_user
+    require_root_for_mutation
+    acquire_lock
+    state_init
+    rollback_run "${ROLLBACK_TS}"
+    return 0
+  fi
+  preflight
+  require_root_for_mutation
+  acquire_lock
+  state_init
+  load_dropins
+  if [[ -n "${EXPORT_PROFILE_PATH}" && -z "${SELECT_CSV}" && -z "${PROFILE}" && "${MODE_TUI}" == "no" ]]; then
+    apply_profile_defaults
+  fi
+  select_phase
+  if [[ -n "${EXPORT_PROFILE_PATH}" ]]; then
+    export_profile "${EXPORT_PROFILE_PATH}"
+    if [[ "${DRY_RUN}" -eq 1 && -z "${SELECT_CSV}" && -z "${PROFILE}" ]]; then
+      return 0
+    fi
+  fi
+  log_info "Phase PROBE"
+  dispatch_modules probe
+  if [[ "${CHECK_UPDATES}" -eq 1 ]]; then
+    check_updates_report
+  fi
+  log_info "Phase REVIEW"
+  build_plan
+  confirm_review
+  require_root_for_mutation
+  log_info "Phase APPLY"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    local id fn
+    for id in "${MOD_ORDER[@]}"; do
+      [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]] || continue
+      CURRENT_MODULE="${id}"
+      MOD_STATUS["${id}"]="RUN"
+      fn="${MOD_APPLY[${id}]}"
+      "${fn}"
+      MOD_STATUS["${id}"]="OK"
+    done
+    CURRENT_MODULE=""
+  else
+    dispatch_modules apply
+    log_info "Phase VERIFY"
+    dispatch_modules verify
+  fi
+  report_phase
+}
+
+if ! bootstrap_script_is_sourced; then
+  bootstrap_init_runtime
+  main "$@"
+fi
