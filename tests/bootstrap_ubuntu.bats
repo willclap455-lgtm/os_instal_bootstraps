@@ -332,6 +332,19 @@ PY
   [[ "${output}" == *"postfix"* ]]
   [[ "${output}" == *"ffmpeg"* ]]
   [[ "${output}" == *"wireguard"* ]]
+  [[ "${output}" == *"nginx"* ]]
+  [[ "${output}" != *"apache"* ]]
+  [[ "${output}" != *"caddy"* ]]
+}
+
+@test "TUI id column fits spamassassin" {
+  load_script
+  [ "$(tui_id_width)" -ge 12 ]
+  [ "${#MOD_ORDER[@]}" -gt 0 ]
+  local id
+  for id in "${MOD_ORDER[@]}"; do
+    [ "${#id}" -le "$(tui_id_width)" ]
+  done
 }
 
 @test "default drop-in directory is beside the script" {

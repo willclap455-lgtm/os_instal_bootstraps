@@ -593,6 +593,16 @@ tui_draw_header() {
   printf '%s%s%s%s%s\n' "${dim}" "${BOX_ML}" "$(tui_hline "${inner}")" "${BOX_MR}" "${reset}"
 }
 
+tui_id_width() {
+  local id max=10
+  for id in "${MOD_ORDER[@]}"; do
+    if ((${#id} > max)); then
+      max=${#id}
+    fi
+  done
+  printf '%s' "${max}"
+}
+
 tui_module_rows() {
   local rows=$((TERM_ROWS - 12))
   if ((rows < 6)); then
@@ -641,8 +651,8 @@ tui_draw_modules() {
     status="${MOD_STATUS[${id}]:-WAIT}"
     badge="$(tui_status_badge "${status}")"
     cat="${MOD_CAT[${id}]:-custom}"
-    line="$(printf ' %s %-10s %-18s %-22s %s  %-6s  %s' \
-      "${mark}" "${id}" "${cat}" "${MOD_TITLE[${id}]:-}" "${badge}" "${repo}" "${MOD_DESC[${id}]:-}")"
+    line="$(printf ' %s %-*s %-18s %-22s %s  %-6s  %s' \
+      "${mark}" "$(tui_id_width)" "${id}" "${cat}" "${MOD_TITLE[${id}]:-}" "${badge}" "${repo}" "${MOD_DESC[${id}]:-}")"
     printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
     if [[ "${idx}" -eq "${TUI_CURSOR}" ]]; then
       printf '%s' "$(tui_color rev)"
@@ -803,7 +813,7 @@ apply_preset() {
       mod_select_ids base cli python node golang rust docker ops
       ;;
     edge)
-      mod_select_ids base cli nginx caddy certbot haproxy ops
+      mod_select_ids base cli nginx certbot haproxy ops
       ;;
     db)
       mod_select_ids base cli postgres mysql mariadb redis sqlite ops
@@ -2101,24 +2111,49 @@ verify_samba() {
   dpkg -s samba >/dev/null
 }
 
+detect_php_fpm_sock() {
+  local sock
+  for sock in /run/php/php*-fpm.sock /run/php/php-fpm.sock; do
+    if [[ -S "${sock}" ]]; then
+      printf '%s' "${sock}"
+      return 0
+    fi
+  done
+  printf '%s' "/run/php/php-fpm.sock"
+}
+
+detect_php_fpm_service() {
+  local unit
+  unit="$(systemctl list-unit-files 'php*-fpm.service' --no-legend 2>/dev/null | awk '{print $1; exit}')"
+  if [[ -n "${unit}" ]]; then
+    printf '%s' "${unit}"
+    return 0
+  fi
+  printf '%s' "php-fpm"
+}
+
 probe_nextcloud() {
   MOD_STATUS[nextcloud]="PROBE"
-  repo_policy_info "apache2" >/dev/null || true
+  repo_policy_info "nginx" >/dev/null || true
+  repo_policy_info "php-fpm" >/dev/null || true
 }
 
 plan_nextcloud() {
-  plan_add "nextcloud: install apache2 php php-fpm mariadb-server redis-server and Nextcloud PHP modules"
-  plan_add "nextcloud: download Nextcloud into /var/www/nextcloud"
+  plan_add "nextcloud: install nginx php-fpm mariadb-server redis-server and Nextcloud PHP modules"
+  plan_add "nextcloud: download Nextcloud into /var/www/nextcloud and write nginx site config"
 }
 
 apply_nextcloud() {
-  pkg_install apache2 mariadb-server redis-server unzip \
-    php php-cli php-mysql php-xml php-gd php-curl php-zip php-mbstring php-intl php-bcmath php-gmp php-apcu libapache2-mod-php
+  nginx_vendor_or_distro
+  repo_apt_update
+  pkg_install nginx mariadb-server redis-server unzip \
+    php-fpm php-cli php-mysql php-xml php-gd php-curl php-zip php-mbstring php-intl php-bcmath php-gmp php-apcu php-imagick
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log_info "DRY-RUN: download Nextcloud archive to /var/www/nextcloud"
+    log_info "DRY-RUN: write /etc/nginx/conf.d/bootstrap-nextcloud.conf and nginx -t"
     return 0
   fi
-  local tmp
+  local tmp sock fpm
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/nextcloud.XXXXXX")"
   curl -fsSL "https://download.nextcloud.com/server/releases/latest.zip" -o "${tmp}/nextcloud.zip"
   unzip -q "${tmp}/nextcloud.zip" -d "${tmp}"
@@ -2130,16 +2165,37 @@ apply_nextcloud() {
   mv "${tmp}/nextcloud" /var/www/nextcloud
   chown -R www-data:www-data /var/www/nextcloud
   rm -rf "${tmp}"
-  printf '%s\n' "# Managed by bootstrap-ubuntu
-Alias /nextcloud /var/www/nextcloud
-<Directory /var/www/nextcloud>
-  Require all granted
-  AllowOverride All
-  Options FollowSymLinks MultiViews
-</Directory>
-" | write_file_atomic "/etc/apache2/conf-available/bootstrap-nextcloud.conf" "0644"
-  a2enconf bootstrap-nextcloud >/dev/null
-  systemctl enable --now apache2 mariadb redis-server
+  fpm="$(detect_php_fpm_service)"
+  systemctl enable --now "${fpm}" mariadb redis-server nginx
+  sock="$(detect_php_fpm_sock)"
+  cat <<EOF | write_file_atomic "/etc/nginx/conf.d/bootstrap-nextcloud.conf" "0644"
+# Managed by bootstrap-ubuntu
+upstream bootstrap_nextcloud_php {
+    server unix:${sock};
+}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name _;
+    root /var/www/nextcloud;
+    index index.php index.html;
+    client_max_body_size 512M;
+    location / {
+        try_files \$uri \$uri/ /index.php\$is_args\$args;
+    }
+    location ~ \.php(?:\$|/) {
+        include snippets/fastcgi-php.conf;
+        fastcgi_pass bootstrap_nextcloud_php;
+        fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
+        fastcgi_param PATH_INFO \$fastcgi_path_info;
+    }
+    location ~ /\.(?!well-known).* {
+        deny all;
+    }
+}
+EOF
+  nginx -t
+  systemctl reload nginx || systemctl restart nginx
 }
 
 verify_nextcloud() {
@@ -2180,10 +2236,8 @@ init_builtin_modules() {
 
   register_module "nginx" "Nginx" "deb822 vendor repo with distro fallback" 0 \
     probe_nginx plan_nginx apply_nginx verify_nginx "web"
-  register_pkg_module "apache" "Apache" "apache2" 0 "web" "apache2" "apache2"
-  register_pkg_module "caddy" "Caddy" "caddy web server" 0 "web" "caddy" "caddy"
   register_pkg_module "haproxy" "HAProxy" "haproxy load balancer" 0 "web" "haproxy" "haproxy"
-  register_pkg_module "certbot" "Certbot" "Let's Encrypt client" 0 "web" "certbot python3-certbot-nginx python3-certbot-apache" ""
+  register_pkg_module "certbot" "Certbot" "Let's Encrypt nginx client" 0 "web" "certbot python3-certbot-nginx" ""
   register_pkg_module "varnish" "Varnish" "HTTP accelerator" 0 "web" "varnish" "varnish"
 
   register_module "mysql" "MySQL" "mysql-server conservative InnoDB tuning" 0 \
@@ -2209,7 +2263,7 @@ init_builtin_modules() {
   register_pkg_module "opendkim" "OpenDKIM" "DKIM signing" 0 "mail" "opendkim opendkim-tools" "opendkim"
   register_pkg_module "spamassassin" "SpamAssassin" "spamassassin" 0 "mail" "spamassassin" "spamassassin"
 
-  register_module "nextcloud" "Nextcloud" "Apache PHP MariaDB Redis plus Nextcloud" 0 \
+  register_module "nextcloud" "Nextcloud" "Nginx PHP-FPM MariaDB Redis plus Nextcloud" 0 \
     probe_nextcloud plan_nextcloud apply_nextcloud verify_nextcloud "collab"
 
   register_module "docker" "Docker CE" "deb822 vendor repo with distro fallback" 0 \
@@ -2519,7 +2573,7 @@ check_updates_report() {
         mysql) pkgs=(mysql-server) ;;
         postgres) pkgs=(postgresql postgresql-contrib) ;;
         samba) pkgs=(samba smbclient cifs-utils) ;;
-        nextcloud) pkgs=(apache2 mariadb-server redis-server) ;;
+        nextcloud) pkgs=(nginx php-fpm mariadb-server redis-server) ;;
         docker) pkgs=(docker-ce docker.io) ;;
         ops) pkgs=(logrotate) ;;
         *) pkgs=() ;;
