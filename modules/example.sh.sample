@@ -1,0 +1,10 @@
+# Copy to example.sh to enable this drop-in.
+# The loader only sources files that end in .sh.
+
+probe_hello() { MOD_STATUS[hello]="PROBE"; }
+plan_hello() { plan_add "hello: example drop-in planned"; }
+apply_hello() { log_info "hello drop-in apply"; }
+verify_hello() { return 0; }
+
+register_module "hello" "Hello drop-in" "example custom module" 0 \
+  probe_hello plan_hello apply_hello verify_hello "custom"

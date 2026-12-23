@@ -6,14 +6,16 @@
 
 ## === SECTION 00: CONFIG & GLOBALS ===
 
-BOOTSTRAP_VERSION="1.0.0"
+BOOTSTRAP_VERSION="1.1.0"
 BOOTSTRAP_NAME="bootstrap-ubuntu"
 
 # Production paths (override with BOOTSTRAP_* for tests and staged runs).
+# Drop-ins live beside this script so the tool stays self-contained.
 STATE_DIR="${BOOTSTRAP_STATE_DIR:-/var/lib/bootstrap-ubuntu}"
 BACKUP_DIR="${BOOTSTRAP_BACKUP_DIR:-/var/backups/bootstrap-ubuntu}"
 LOG_DIR="${BOOTSTRAP_LOG_DIR:-/var/log/bootstrap-ubuntu}"
-DROPIN_DIR="${BOOTSTRAP_DROPIN_DIR:-/etc/bootstrap-ubuntu/modules.d}"
+SCRIPT_DIR=""
+DROPIN_DIR="${BOOTSTRAP_DROPIN_DIR:-}"
 LOCK_FILE="${BOOTSTRAP_LOCK_FILE:-/run/lock/bootstrap-ubuntu.lock}"
 
 STATE_FILE=""
@@ -39,7 +41,9 @@ APT_UPDATED=0
 CURRENT_MODULE=""
 TUI_ACTIVE=0
 TUI_CURSOR=0
+TUI_OFFSET=0
 TUI_LOG_LINES=()
+LIST_MODULES=0
 LOCK_FD_OPEN=0
 PRESET_NAME=""
 INTERRUPT_MARKED=0
@@ -85,6 +89,10 @@ declare -gA MOD_PLAN=()
 declare -gA MOD_APPLY=()
 declare -gA MOD_VERIFY=()
 declare -gA MOD_REPO_EFFECTIVE=()
+declare -gA MOD_CAT=()
+declare -gA MOD_KIND=()
+declare -gA MOD_PKGS=()
+declare -gA MOD_SVCS=()
 
 # Plan / review buffers
 declare -ga PLAN_LINES=()
@@ -130,6 +138,22 @@ bootstrap_script_is_sourced() {
   [[ "${BASH_SOURCE[0]}" != "$0" ]]
 }
 
+resolve_script_dir() {
+  local src="${BASH_SOURCE[0]}"
+  local dir
+  dir="$(cd "$(dirname "${src}")" && pwd)"
+  printf '%s' "${dir}"
+}
+
+resolve_paths() {
+  SCRIPT_DIR="$(resolve_script_dir)"
+  if [[ -z "${BOOTSTRAP_DROPIN_DIR:-}" && -z "${DROPIN_DIR}" ]]; then
+    DROPIN_DIR="${SCRIPT_DIR}/modules"
+  elif [[ -n "${BOOTSTRAP_DROPIN_DIR:-}" ]]; then
+    DROPIN_DIR="${BOOTSTRAP_DROPIN_DIR}"
+  fi
+}
+
 bootstrap_init_runtime() {
   if [[ "${BOOTSTRAP_TESTING:-0}" != "1" ]]; then
     set -euo pipefail
@@ -137,6 +161,7 @@ bootstrap_init_runtime() {
   IFS=$'\n\t'
   export DEBIAN_FRONTEND=noninteractive
   umask 022
+  resolve_paths
   STATE_FILE="${STATE_DIR}/state.json"
 }
 
@@ -568,6 +593,28 @@ tui_draw_header() {
   printf '%s%s%s%s%s\n' "${dim}" "${BOX_ML}" "$(tui_hline "${inner}")" "${BOX_MR}" "${reset}"
 }
 
+tui_module_rows() {
+  local rows=$((TERM_ROWS - 12))
+  if ((rows < 6)); then
+    rows=6
+  fi
+  printf '%s' "${rows}"
+}
+
+tui_ensure_cursor_visible() {
+  local rows
+  rows="$(tui_module_rows)"
+  if ((TUI_CURSOR < TUI_OFFSET)); then
+    TUI_OFFSET="${TUI_CURSOR}"
+  fi
+  if ((TUI_CURSOR >= TUI_OFFSET + rows)); then
+    TUI_OFFSET=$((TUI_CURSOR - rows + 1))
+  fi
+  if ((TUI_OFFSET < 0)); then
+    TUI_OFFSET=0
+  fi
+}
+
 tui_draw_modules() {
   local width=$((TERM_COLS - 1))
   ((width < 60)) && width=60
@@ -577,9 +624,15 @@ tui_draw_modules() {
   dim="$(tui_color dim)"
   reset="$(tui_color reset)"
   ok="$(tui_color ok)"
-  local idx=0
-  local id mark repo status line badge
-  for id in "${MOD_ORDER[@]}"; do
+  tui_ensure_cursor_visible
+  local rows idx id mark repo status line badge cat
+  rows="$(tui_module_rows)"
+  local last=$((TUI_OFFSET + rows))
+  if ((last > ${#MOD_ORDER[@]})); then
+    last=${#MOD_ORDER[@]}
+  fi
+  for ((idx = TUI_OFFSET; idx < last; idx++)); do
+    id="${MOD_ORDER[${idx}]}"
     mark='[ ]'
     if [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]]; then
       mark='[X]'
@@ -587,8 +640,9 @@ tui_draw_modules() {
     repo="${MOD_REPO_MODE[${id}]:-AUTO}"
     status="${MOD_STATUS[${id}]:-WAIT}"
     badge="$(tui_status_badge "${status}")"
-    line="$(printf ' %s %-8s %-28s %s  %-6s  %s' \
-      "${mark}" "${id}" "${MOD_TITLE[${id}]:-}" "${badge}" "${repo}" "${MOD_DESC[${id}]:-}")"
+    cat="${MOD_CAT[${id}]:-custom}"
+    line="$(printf ' %s %-10s %-18s %-22s %s  %-6s  %s' \
+      "${mark}" "${id}" "${cat}" "${MOD_TITLE[${id}]:-}" "${badge}" "${repo}" "${MOD_DESC[${id}]:-}")"
     printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
     if [[ "${idx}" -eq "${TUI_CURSOR}" ]]; then
       printf '%s' "$(tui_color rev)"
@@ -604,7 +658,13 @@ tui_draw_modules() {
       printf '%s' "${reset}"
     fi
     printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
-    idx=$((idx + 1))
+  done
+  local drawn=$((last - TUI_OFFSET))
+  local blank
+  for ((blank = drawn; blank < rows; blank++)); do
+    printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
+    tui_pad "" "${inner}"
+    printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
   done
 }
 
@@ -617,8 +677,7 @@ tui_draw_log() {
   dim="$(tui_color dim)"
   reset="$(tui_color reset)"
   printf '%s%s%s%s%s\n' "${dim}" "${BOX_ML}" "$(tui_hline "${inner}")" "${BOX_MR}" "${reset}"
-  local max_log=$((TERM_ROWS - ${#MOD_ORDER[@]} - 10))
-  ((max_log < 4)) && max_log=4
+  local max_log=4
   local start=0
   if ((${#TUI_LOG_LINES[@]} > max_log)); then
     start=$((${#TUI_LOG_LINES[@]} - max_log))
@@ -634,8 +693,8 @@ tui_draw_log() {
     printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
   done
   printf '%s%s%s%s%s\n' "${accent}" "${BOX_BL}" "$(tui_hline "${inner}")" "${BOX_BR}" "${reset}"
-  printf '%s up/down j/k  space toggle  m repo  p preset  a all  n none  d preview  enter confirm  q quit%s\n' \
-    "${dim}" "${reset}"
+  printf '%s %s/%s  up/down j/k  pgup/pgdn  space toggle  m repo  p preset  a all  n none  d preview  enter confirm  q quit%s\n' \
+    "${dim}" "$((TUI_CURSOR + 1))" "${#MOD_ORDER[@]}" "${reset}"
 }
 
 tui_redraw() {
@@ -659,8 +718,16 @@ tui_read_key() {
     return 0
   fi
   if [[ "${key}" == $'\x1b' ]]; then
-    read -rsn2 -t 0.08 seq </dev/tty || true
+    read -rsn1 -t 0.08 seq </dev/tty || true
     key="${key}${seq}"
+    if [[ "${seq}" == "[" ]]; then
+      read -rsn1 -t 0.08 seq </dev/tty || true
+      key="${key}${seq}"
+      if [[ "${seq}" =~ ^[0-9]$ ]]; then
+        read -rsn1 -t 0.08 seq </dev/tty || true
+        key="${key}${seq}"
+      fi
+    fi
   fi
   IFS="${old_ifs}"
   printf '%s' "${key}"
@@ -718,26 +785,37 @@ mod_cycle_repo() {
   esac
 }
 
+mod_select_ids() {
+  local id
+  for id in "$@"; do
+    if [[ -n "${MOD_TITLE[${id}]:-}" ]]; then
+      MOD_SELECTED["${id}"]=1
+    fi
+  done
+}
+
 apply_preset() {
   local name="$1"
   PRESET_NAME="${name}"
   mod_select_none
   case "${name}" in
     dev)
-      MOD_SELECTED[base]=1
-      MOD_SELECTED[python]=1
-      MOD_SELECTED[docker]=1
-      MOD_SELECTED[ops]=1
+      mod_select_ids base cli python node golang rust docker ops
       ;;
     edge)
-      MOD_SELECTED[base]=1
-      MOD_SELECTED[nginx]=1
-      MOD_SELECTED[ops]=1
+      mod_select_ids base cli nginx caddy certbot haproxy ops
       ;;
     db)
-      MOD_SELECTED[base]=1
-      MOD_SELECTED[mysql]=1
-      MOD_SELECTED[ops]=1
+      mod_select_ids base cli postgres mysql mariadb redis sqlite ops
+      ;;
+    directory)
+      mod_select_ids base cli ldap samba kerberos sssd winbind ops
+      ;;
+    mail)
+      mod_select_ids base cli postfix dovecot rspamd opendkim ops
+      ;;
+    media)
+      mod_select_ids base cli ffmpeg audio sox imagemagick mpd icecast ops
       ;;
     *)
       PRESET_NAME=""
@@ -754,6 +832,9 @@ mod_cycle_preset() {
     "") apply_preset "dev" ;;
     dev) apply_preset "edge" ;;
     edge) apply_preset "db" ;;
+    db) apply_preset "directory" ;;
+    directory) apply_preset "mail" ;;
+    mail) apply_preset "media" ;;
     *)
       PRESET_NAME=""
       apply_profile_defaults
@@ -778,14 +859,18 @@ apply_named_profile() {
     homelab)
       PRESET_NAME="homelab"
       mod_select_none
-      MOD_SELECTED[base]=1
-      MOD_SELECTED[python]=1
-      MOD_SELECTED[nginx]=1
-      MOD_SELECTED[docker]=1
-      MOD_SELECTED[ops]=1
+      mod_select_ids base cli python nginx docker postgres samba nextcloud cockpit ops
+      ;;
+    directory) apply_preset "directory" ;;
+    mail-node) apply_preset "mail" ;;
+    media-node) apply_preset "media" ;;
+    workstation)
+      PRESET_NAME="workstation"
+      mod_select_none
+      mod_select_ids base cli python audio ffmpeg ops
       ;;
     *)
-      die "Unknown profile '${name}' (dev-workstation|edge-proxy|db-node|homelab)"
+      die "Unknown profile '${name}' (dev-workstation|edge-proxy|db-node|homelab|directory|mail-node|media-node|workstation)"
       ;;
   esac
 }
@@ -850,6 +935,18 @@ tui_select_loop() {
       $'\x1b[B' | j | J)
         if ((TUI_CURSOR < ${#MOD_ORDER[@]} - 1)); then
           TUI_CURSOR=$((TUI_CURSOR + 1))
+        fi
+        ;;
+      $'\x1b[5~')
+        TUI_CURSOR=$((TUI_CURSOR - $(tui_module_rows)))
+        if ((TUI_CURSOR < 0)); then
+          TUI_CURSOR=0
+        fi
+        ;;
+      $'\x1b[6~')
+        TUI_CURSOR=$((TUI_CURSOR + $(tui_module_rows)))
+        if ((TUI_CURSOR >= ${#MOD_ORDER[@]})); then
+          TUI_CURSOR=$((${#MOD_ORDER[@]} - 1))
         fi
         ;;
       ' ')
@@ -1352,6 +1449,7 @@ register_module() {
   local plan_fn="$6"
   local apply_fn="$7"
   local verify_fn="$8"
+  local category="${9:-custom}"
   local existing=0
   local cur
   for cur in "${MOD_ORDER[@]}"; do
@@ -1375,6 +1473,147 @@ register_module() {
   MOD_APPLY["${id}"]="${apply_fn}"
   MOD_VERIFY["${id}"]="${verify_fn}"
   MOD_REPO_EFFECTIVE["${id}"]="AUTO"
+  MOD_CAT["${id}"]="${category}"
+  MOD_KIND["${id}"]="custom"
+}
+
+split_words() {
+  local text="$1"
+  local -a words=()
+  local old_ifs="${IFS}"
+  IFS=' '
+  # shellcheck disable=SC2206
+  words=(${text})
+  IFS="${old_ifs}"
+  printf '%s\n' "${words[@]}"
+}
+
+probe_pkg_module() {
+  local id="$1"
+  local pkg
+  MOD_STATUS["${id}"]="PROBE"
+  while IFS= read -r pkg; do
+    [[ -z "${pkg}" ]] && continue
+    repo_policy_info "${pkg}" >/dev/null || true
+    break
+  done < <(split_words "${MOD_PKGS[${id}]:-}")
+}
+
+plan_pkg_module() {
+  local id="$1"
+  plan_add "${id}: install ${MOD_PKGS[${id}]:-}"
+  if [[ -n "${MOD_SVCS[${id}]:-}" ]]; then
+    plan_add "${id}: enable services ${MOD_SVCS[${id}]}"
+  fi
+}
+
+apply_pkg_module() {
+  local id="$1"
+  local -a pkgs=()
+  local -a svcs=()
+  local item
+  while IFS= read -r item; do
+    [[ -z "${item}" ]] && continue
+    pkgs+=("${item}")
+  done < <(split_words "${MOD_PKGS[${id}]:-}")
+  if ((${#pkgs[@]} > 0)); then
+    preseed_pkg_module "${pkgs[@]}"
+    pkg_install "${pkgs[@]}"
+  fi
+  while IFS= read -r item; do
+    [[ -z "${item}" ]] && continue
+    svcs+=("${item}")
+  done < <(split_words "${MOD_SVCS[${id}]:-}")
+  for item in "${svcs[@]}"; do
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log_info "DRY-RUN: systemctl enable --now ${item}"
+    else
+      systemctl enable --now "${item}" || log_warn "Could not enable ${item}"
+    fi
+  done
+}
+
+verify_pkg_module() {
+  local id="$1"
+  local pkg
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify ${id}"
+    return 0
+  fi
+  while IFS= read -r pkg; do
+    [[ -z "${pkg}" ]] && continue
+    dpkg -s "${pkg}" >/dev/null 2>&1
+    return $?
+  done < <(split_words "${MOD_PKGS[${id}]:-}")
+  return 0
+}
+
+preseed_pkg_module() {
+  local pkg
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    return 0
+  fi
+  if ! have_cmd debconf-set-selections; then
+    return 0
+  fi
+  for pkg in "$@"; do
+    case "${pkg}" in
+      postfix)
+        printf '%s\n' \
+          "postfix postfix/main_mailer_type select Internet Site" \
+          "postfix postfix/mailname string ${HOST_NAME:-localhost}" \
+          | debconf-set-selections
+        ;;
+      slapd)
+        printf '%s\n' \
+          "slapd slapd/no_configuration boolean false" \
+          "slapd slapd/domain string ${HOST_NAME:-localdomain}" \
+          "slapd shared/organization string bootstrap-ubuntu" \
+          "slapd slapd/password1 password bootstrap-ubuntu" \
+          "slapd slapd/password2 password bootstrap-ubuntu" \
+          | debconf-set-selections
+        ;;
+    esac
+  done
+}
+
+register_pkg_module() {
+  local id="$1"
+  local title="$2"
+  local desc="$3"
+  local default_on="$4"
+  local category="$5"
+  local packages="$6"
+  local services="${7:-}"
+  register_module "${id}" "${title}" "${desc}" "${default_on}" \
+    probe_pkg_module plan_pkg_module apply_pkg_module verify_pkg_module "${category}"
+  MOD_KIND["${id}"]="pkg"
+  MOD_PKGS["${id}"]="${packages}"
+  MOD_SVCS["${id}"]="${services}"
+}
+
+module_invoke() {
+  local id="$1"
+  local phase="$2"
+  local fn=""
+  if [[ "${MOD_KIND[${id}]:-custom}" == "pkg" ]]; then
+    case "${phase}" in
+      probe) probe_pkg_module "${id}" ;;
+      plan) plan_pkg_module "${id}" ;;
+      apply) apply_pkg_module "${id}" ;;
+      verify) verify_pkg_module "${id}" ;;
+      *) die "Unknown dispatch phase ${phase}" ;;
+    esac
+    return $?
+  fi
+  case "${phase}" in
+    probe) fn="${MOD_PROBE[${id}]}" ;;
+    plan) fn="${MOD_PLAN[${id}]}" ;;
+    apply) fn="${MOD_APPLY[${id}]}" ;;
+    verify) fn="${MOD_VERIFY[${id}]}" ;;
+    *) die "Unknown dispatch phase ${phase}" ;;
+  esac
+  "${fn}"
 }
 
 plan_add() {
@@ -1776,35 +2015,263 @@ verify_ops() {
   [[ -f /etc/systemd/journald.conf.d/bootstrap.conf ]]
 }
 
+# --- postgres / samba / nextcloud / ldap-aware extras ---
+
+probe_postgres() {
+  MOD_STATUS[postgres]="PROBE"
+  repo_policy_info "postgresql" >/dev/null || true
+  if port_in_use 5432; then
+    log_warn "Port 5432 already in use"
+  fi
+}
+
+plan_postgres() {
+  plan_add "postgres: install postgresql postgresql-contrib"
+  plan_add "postgres: write conservative shared_buffers drop-in"
+}
+
+apply_postgres() {
+  pkg_install postgresql postgresql-contrib
+  local shared_mb=$((MEM_TOTAL_MB / 8))
+  ((shared_mb < 128)) && shared_mb=128
+  ((shared_mb > 1024)) && shared_mb=1024
+  printf '%s\n' "# Managed by bootstrap-ubuntu
+listen_addresses = 'localhost'
+shared_buffers = ${shared_mb}MB
+max_connections = 100
+" | write_file_atomic "/etc/postgresql/bootstrap-ubuntu.conf" "0644"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: enable postgresql and include bootstrap-ubuntu.conf"
+    return 0
+  fi
+  local conf
+  conf="$(find /etc/postgresql -name postgresql.conf -print -quit 2>/dev/null || true)"
+  if [[ -n "${conf}" ]] && ! grep -q "bootstrap-ubuntu.conf" "${conf}"; then
+    backup_file "${conf}"
+    printf "\ninclude = '/etc/postgresql/bootstrap-ubuntu.conf'\n" >>"${conf}"
+  fi
+  systemctl enable --now postgresql
+}
+
+verify_postgres() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify postgres"
+    return 0
+  fi
+  systemctl is-active --quiet postgresql
+}
+
+probe_samba() {
+  MOD_STATUS[samba]="PROBE"
+  repo_policy_info "samba" >/dev/null || true
+}
+
+plan_samba() {
+  plan_add "samba: install samba smbclient cifs-utils"
+  plan_add "samba: create /srv/samba/share and bootstrap share drop-in"
+}
+
+apply_samba() {
+  pkg_install samba smbclient cifs-utils
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: mkdir /srv/samba/share and write /etc/samba/smb-bootstrap.conf"
+    return 0
+  fi
+  mkdir -p /srv/samba/share
+  chmod 2775 /srv/samba/share
+  printf '%s\n' "# Managed by bootstrap-ubuntu
+[bootstrap]
+path = /srv/samba/share
+browseable = yes
+read only = yes
+guest ok = no
+" | write_file_atomic "/etc/samba/smb-bootstrap.conf" "0644"
+  if [[ -f /etc/samba/smb.conf ]] && ! grep -q "smb-bootstrap.conf" /etc/samba/smb.conf; then
+    backup_file /etc/samba/smb.conf
+    printf '\ninclude = /etc/samba/smb-bootstrap.conf\n' >>/etc/samba/smb.conf
+  fi
+  systemctl enable --now smbd nmbd || true
+}
+
+verify_samba() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify samba"
+    return 0
+  fi
+  dpkg -s samba >/dev/null
+}
+
+probe_nextcloud() {
+  MOD_STATUS[nextcloud]="PROBE"
+  repo_policy_info "apache2" >/dev/null || true
+}
+
+plan_nextcloud() {
+  plan_add "nextcloud: install apache2 php php-fpm mariadb-server redis-server and Nextcloud PHP modules"
+  plan_add "nextcloud: download Nextcloud into /var/www/nextcloud"
+}
+
+apply_nextcloud() {
+  pkg_install apache2 mariadb-server redis-server unzip \
+    php php-cli php-mysql php-xml php-gd php-curl php-zip php-mbstring php-intl php-bcmath php-gmp php-apcu libapache2-mod-php
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: download Nextcloud archive to /var/www/nextcloud"
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/nextcloud.XXXXXX")"
+  curl -fsSL "https://download.nextcloud.com/server/releases/latest.zip" -o "${tmp}/nextcloud.zip"
+  unzip -q "${tmp}/nextcloud.zip" -d "${tmp}"
+  mkdir -p /var/www
+  if [[ -d /var/www/nextcloud ]]; then
+    backup_file /var/www/nextcloud
+  fi
+  rm -rf /var/www/nextcloud
+  mv "${tmp}/nextcloud" /var/www/nextcloud
+  chown -R www-data:www-data /var/www/nextcloud
+  rm -rf "${tmp}"
+  printf '%s\n' "# Managed by bootstrap-ubuntu
+Alias /nextcloud /var/www/nextcloud
+<Directory /var/www/nextcloud>
+  Require all granted
+  AllowOverride All
+  Options FollowSymLinks MultiViews
+</Directory>
+" | write_file_atomic "/etc/apache2/conf-available/bootstrap-nextcloud.conf" "0644"
+  a2enconf bootstrap-nextcloud >/dev/null
+  systemctl enable --now apache2 mariadb redis-server
+}
+
+verify_nextcloud() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify nextcloud"
+    return 0
+  fi
+  [[ -f /var/www/nextcloud/index.php ]]
+}
+
 init_builtin_modules() {
   MOD_ORDER=()
+
   register_module "base" "Base hardening" "certs curl gnupg ufw fail2ban unattended" 1 \
-    probe_base plan_base apply_base verify_base
+    probe_base plan_base apply_base verify_base "hardening"
+  register_pkg_module "cli" "Core CLI" "tmux htop git vim rsync dnsutils" 1 "core" \
+    "tmux htop btop tree rsync git vim nano wget net-tools dnsutils traceroute mtr-tiny lsof strace ncdu zip p7zip-full" ""
+  register_pkg_module "sshd" "OpenSSH server" "openssh-server" 0 "core" "openssh-server" "ssh"
+  register_pkg_module "chrony" "Time sync" "chrony NTP" 0 "core" "chrony" "chrony"
+  register_pkg_module "sysstat" "Sysstat" "sar iostat pidstat" 0 "core" "sysstat" "sysstat"
+
+  register_pkg_module "audit" "Auditd" "Linux audit framework" 0 "hardening" "auditd audispd-plugins" "auditd"
+  register_pkg_module "apparmor" "AppArmor utils" "apparmor profiles and tools" 0 "hardening" "apparmor-utils apparmor-profiles" "apparmor"
+  register_pkg_module "aide" "AIDE" "file integrity monitor" 0 "hardening" "aide aide-common" ""
+  register_pkg_module "lynis" "Lynis" "host auditing" 0 "hardening" "lynis" ""
+  register_pkg_module "rkhunter" "rkhunter" "rootkit hunter" 0 "hardening" "rkhunter" ""
+
   register_module "python" "Python toolchain" "venv headers uv pyenv for target user" 1 \
-    probe_python plan_python apply_python verify_python
+    probe_python plan_python apply_python verify_python "languages"
+  register_pkg_module "node" "Node.js" "nodejs npm" 0 "languages" "nodejs npm" ""
+  register_pkg_module "golang" "Go" "golang-go" 0 "languages" "golang-go" ""
+  register_pkg_module "rust" "Rust" "rustc cargo" 0 "languages" "rustc cargo" ""
+  register_pkg_module "java" "Java JDK" "default-jdk" 0 "languages" "default-jdk" ""
+  register_pkg_module "ruby" "Ruby" "ruby ruby-dev" 0 "languages" "ruby ruby-dev" ""
+  register_pkg_module "php" "PHP" "php-cli php-fpm common modules" 0 "languages" \
+    "php-cli php-fpm php-mysql php-xml php-curl php-gd php-mbstring php-zip php-intl" ""
+  register_pkg_module "perl" "Perl" "perl" 0 "languages" "perl" ""
+
   register_module "nginx" "Nginx" "deb822 vendor repo with distro fallback" 0 \
-    probe_nginx plan_nginx apply_nginx verify_nginx
+    probe_nginx plan_nginx apply_nginx verify_nginx "web"
+  register_pkg_module "apache" "Apache" "apache2" 0 "web" "apache2" "apache2"
+  register_pkg_module "caddy" "Caddy" "caddy web server" 0 "web" "caddy" "caddy"
+  register_pkg_module "haproxy" "HAProxy" "haproxy load balancer" 0 "web" "haproxy" "haproxy"
+  register_pkg_module "certbot" "Certbot" "Let's Encrypt client" 0 "web" "certbot python3-certbot-nginx python3-certbot-apache" ""
+  register_pkg_module "varnish" "Varnish" "HTTP accelerator" 0 "web" "varnish" "varnish"
+
   register_module "mysql" "MySQL" "mysql-server conservative InnoDB tuning" 0 \
-    probe_mysql plan_mysql apply_mysql verify_mysql
+    probe_mysql plan_mysql apply_mysql verify_mysql "databases"
+  register_module "postgres" "PostgreSQL" "postgresql plus conservative shared_buffers" 0 \
+    probe_postgres plan_postgres apply_postgres verify_postgres "databases"
+  register_pkg_module "mariadb" "MariaDB" "mariadb-server client" 0 "databases" "mariadb-server mariadb-client" "mariadb"
+  register_pkg_module "sqlite" "SQLite" "sqlite3 CLI" 0 "databases" "sqlite3" ""
+  register_pkg_module "redis" "Redis" "redis-server" 0 "databases" "redis-server" "redis-server"
+  register_pkg_module "memcached" "Memcached" "memcached" 0 "databases" "memcached" "memcached"
+
+  register_pkg_module "ldap" "OpenLDAP" "slapd ldap-utils" 0 "directory" "slapd ldap-utils" "slapd"
+  register_module "samba" "Samba" "SMB/CIFS file sharing" 0 \
+    probe_samba plan_samba apply_samba verify_samba "directory"
+  register_pkg_module "kerberos" "Kerberos" "krb5 user KDC admin" 0 "directory" "krb5-user krb5-kdc krb5-admin-server" ""
+  register_pkg_module "sssd" "SSSD / realmd" "AD and LDAP identity client" 0 "directory" \
+    "sssd sssd-ad sssd-ldap realmd adcli packagekit" "sssd"
+  register_pkg_module "winbind" "Winbind" "NSS/PAM winbind" 0 "directory" "libnss-winbind libpam-winbind winbind" "winbind"
+
+  register_pkg_module "postfix" "Postfix" "SMTP server" 0 "mail" "postfix mailutils" "postfix"
+  register_pkg_module "dovecot" "Dovecot" "IMAP POP3 LMTP" 0 "mail" "dovecot-imapd dovecot-pop3d dovecot-lmtpd" "dovecot"
+  register_pkg_module "rspamd" "Rspamd" "spam filtering" 0 "mail" "rspamd" "rspamd"
+  register_pkg_module "opendkim" "OpenDKIM" "DKIM signing" 0 "mail" "opendkim opendkim-tools" "opendkim"
+  register_pkg_module "spamassassin" "SpamAssassin" "spamassassin" 0 "mail" "spamassassin" "spamassassin"
+
+  register_module "nextcloud" "Nextcloud" "Apache PHP MariaDB Redis plus Nextcloud" 0 \
+    probe_nextcloud plan_nextcloud apply_nextcloud verify_nextcloud "collab"
+
   register_module "docker" "Docker CE" "deb822 vendor repo with distro fallback" 0 \
-    probe_docker plan_docker apply_docker verify_docker
+    probe_docker plan_docker apply_docker verify_docker "containers"
+  register_pkg_module "podman" "Podman" "daemonless containers" 0 "containers" "podman" ""
+  register_pkg_module "lxc" "LXC" "linux containers" 0 "containers" "lxc" ""
+  register_pkg_module "libvirt" "Libvirt/KVM" "qemu-kvm libvirt virtinst" 0 "containers" \
+    "qemu-kvm libvirt-daemon-system virtinst" "libvirtd"
+
+  register_pkg_module "wireguard" "WireGuard" "wireguard tools" 0 "network" "wireguard wireguard-tools" ""
+  register_pkg_module "openvpn" "OpenVPN" "openvpn" 0 "network" "openvpn" "openvpn"
+  register_pkg_module "strongswan" "strongSwan" "IPsec VPN" 0 "network" "strongswan" "strongswan-starter"
+  register_pkg_module "bind9" "BIND9" "authoritative/recursive DNS" 0 "network" "bind9 bind9-utils" "named"
+  register_pkg_module "unbound" "Unbound" "validating resolver" 0 "network" "unbound" "unbound"
+  register_pkg_module "dnsmasq" "dnsmasq" "DNS/DHCP helper" 0 "network" "dnsmasq" "dnsmasq"
+  register_pkg_module "kea" "Kea DHCP" "kea-dhcp4-server" 0 "network" "kea-dhcp4-server" "kea-dhcp4-server"
+  register_pkg_module "nfs" "NFS server" "nfs-kernel-server" 0 "network" "nfs-kernel-server" "nfs-server"
+  register_pkg_module "avahi" "Avahi" "mDNS/DNS-SD" 0 "network" "avahi-daemon" "avahi-daemon"
+  register_pkg_module "snmp" "SNMP" "snmpd snmp" 0 "network" "snmpd snmp" "snmpd"
+  register_pkg_module "keepalived" "Keepalived" "VRRP failover" 0 "network" "keepalived" "keepalived"
+  register_pkg_module "frr" "FRR" "BGP OSPF routing" 0 "network" "frr" "frr"
+  register_pkg_module "bird" "BIRD" "bird2 routing daemon" 0 "network" "bird2" "bird"
+  register_pkg_module "nmap" "Nmap" "network mapper" 0 "network" "nmap" ""
+  register_pkg_module "tcpdump" "Packet tools" "tcpdump wireshark-common" 0 "network" "tcpdump wireshark-common" ""
+
+  register_pkg_module "ffmpeg" "FFmpeg" "audio/video toolkit" 0 "media" "ffmpeg" ""
+  register_pkg_module "audio" "Audio stack" "ALSA PipeWire WirePlumber" 0 "media" \
+    "alsa-utils pipewire pipewire-pulse wireplumber pulseaudio-utils" ""
+  register_pkg_module "sox" "SoX" "swiss army knife of sound" 0 "media" "sox libsox-fmt-all" ""
+  register_pkg_module "imagemagick" "ImageMagick" "image conversion" 0 "media" "imagemagick" ""
+  register_pkg_module "mediainfo" "MediaInfo" "media metadata" 0 "media" "mediainfo" ""
+  register_pkg_module "ytdlp" "yt-dlp" "media downloader" 0 "media" "yt-dlp" ""
+  register_pkg_module "mpd" "MPD" "music player daemon" 0 "media" "mpd mpc" "mpd"
+  register_pkg_module "icecast" "Icecast" "streaming media server" 0 "media" "icecast2" "icecast2"
+  register_pkg_module "vlc" "VLC" "media player" 0 "media" "vlc" ""
+  register_pkg_module "obs" "OBS Studio" "recording and streaming" 0 "media" "obs-studio" ""
+
+  register_pkg_module "cockpit" "Cockpit" "web admin console" 0 "monitor" "cockpit" "cockpit"
+  register_pkg_module "netdata" "Netdata" "real-time monitoring" 0 "monitor" "netdata" "netdata"
+  register_pkg_module "prometheus" "Prometheus node" "prometheus-node-exporter" 0 "monitor" "prometheus-node-exporter" "prometheus-node-exporter"
+  register_pkg_module "zabbix" "Zabbix agent" "zabbix-agent" 0 "monitor" "zabbix-agent" "zabbix-agent"
+  register_pkg_module "glances" "Glances" "system monitor" 0 "monitor" "glances" ""
+
   register_module "ops" "Ops hygiene" "journald limits logrotate summary" 1 \
-    probe_ops plan_ops apply_ops verify_ops
+    probe_ops plan_ops apply_ops verify_ops "ops"
+}
+
+list_modules() {
+  local id
+  printf '%-12s %-12s %-4s %s\n' "ID" "CATEGORY" "DEF" "TITLE"
+  for id in "${MOD_ORDER[@]}"; do
+    printf '%-12s %-12s %-4s %s\n' \
+      "${id}" "${MOD_CAT[${id}]:-custom}" "${MOD_DEFAULT[${id}]:-0}" "${MOD_TITLE[${id}]:-}"
+  done
 }
 
 dispatch_modules() {
   local phase="$1"
-  local id fn rc
+  local id rc
   for id in "${MOD_ORDER[@]}"; do
     [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]] || continue
     CURRENT_MODULE="${id}"
-    case "${phase}" in
-      probe) fn="${MOD_PROBE[${id}]}" ;;
-      plan) fn="${MOD_PLAN[${id}]}" ;;
-      apply) fn="${MOD_APPLY[${id}]}" ;;
-      verify) fn="${MOD_VERIFY[${id}]}" ;;
-      *) die "Unknown dispatch phase ${phase}" ;;
-    esac
     MOD_STATUS["${id}"]="$(printf '%s' "${phase}" | tr '[:lower:]' '[:upper:]')"
     if [[ "${phase}" == "probe" ]]; then
       MOD_STATUS["${id}"]="PROBE"
@@ -1813,7 +2280,7 @@ dispatch_modules() {
     fi
     log_info "Module ${id} phase ${phase}"
     rc=0
-    "${fn}" || rc=$?
+    module_invoke "${id}" "${phase}" || rc=$?
     if [[ "${rc}" -ne 0 ]]; then
       MOD_STATUS["${id}"]="FAIL"
       state_set_module "${id}" "FAIL"
@@ -1833,6 +2300,9 @@ dispatch_modules() {
 ## === SECTION 60: OPTIONAL DROP-IN LOADER ===
 
 load_dropins() {
+  if [[ -z "${DROPIN_DIR}" ]]; then
+    resolve_paths
+  fi
   if [[ ! -d "${DROPIN_DIR}" ]]; then
     log_info "No drop-in directory at ${DROPIN_DIR}"
     return 0
@@ -1871,8 +2341,9 @@ Usage: sudo ./bootstrap-ubuntu.sh [options]
 Selection:
   --tui                      Force interactive BBS checklist
   --no-tui                   Disable TUI (CI/SSH without TTY)
-  --select <m1,m2,...>       Comma-separated modules: base,python,nginx,mysql,docker,ops
-  --profile <name>           dev-workstation | edge-proxy | db-node | homelab
+  --select <m1,m2,...>       Comma-separated module ids (see --list-modules)
+  --list-modules             Print the built-in and drop-in catalog
+  --profile <name>           workstation | dev-workstation | edge-proxy | db-node | homelab | directory | mail-node | media-node
   --theme <name>             amber | cyan | green | mono
   --yes                      Confirm apply without a prompt (required with --no-tui)
 
@@ -1885,12 +2356,13 @@ Safety:
   --import-profile <path>    Read KEY=VALUE profile
 
 Paths:
-  --dropin-dir <path>        Override /etc/bootstrap-ubuntu/modules.d
+  --dropin-dir <path>        Override ./modules beside this script
   --log-dir <path>           Override /var/log/bootstrap-ubuntu
   -h, --help                 Show this help
 
-TUI keys: Up/Down j/k, Space toggle, m repo AUTO/DISTRO/VENDOR, p preset dev/edge/db,
-          a all, n none, d preview, Enter confirm, q quit
+TUI keys: Up/Down j/k, PgUp/PgDn, Space toggle, m repo AUTO/DISTRO/VENDOR,
+          p preset dev/edge/db/directory/mail/media, a all, n none, d preview,
+          Enter confirm, q quit
 EOF
 }
 
@@ -1907,6 +2379,9 @@ parse_cli() {
         shift
         [[ $# -gt 0 ]] || die "--select requires a value"
         SELECT_CSV="$1"
+        ;;
+      --list-modules)
+        LIST_MODULES=1
         ;;
       --profile)
         shift
@@ -2006,11 +2481,10 @@ install_traps() {
 
 build_plan() {
   PLAN_LINES=()
-  local id fn
+  local id
   for id in "${MOD_ORDER[@]}"; do
     if [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]]; then
-      fn="${MOD_PLAN[${id}]}"
-      "${fn}"
+      module_invoke "${id}" plan
     else
       MOD_STATUS["${id}"]="SKIP"
     fi
@@ -2031,15 +2505,26 @@ check_updates_report() {
   local -a pkgs=()
   for id in "${MOD_ORDER[@]}"; do
     [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]] || continue
-    case "${id}" in
-      base) pkgs=(ca-certificates curl gnupg jq unzip ufw fail2ban unattended-upgrades) ;;
-      python) pkgs=(build-essential python3-venv python3-dev pkg-config) ;;
-      nginx) pkgs=(nginx) ;;
-      mysql) pkgs=(mysql-server) ;;
-      docker) pkgs=(docker-ce docker.io) ;;
-      ops) pkgs=(logrotate) ;;
-      *) pkgs=() ;;
-    esac
+    if [[ -n "${MOD_PKGS[${id}]:-}" ]]; then
+      pkgs=()
+      while IFS= read -r pkg; do
+        [[ -z "${pkg}" ]] && continue
+        pkgs+=("${pkg}")
+      done < <(split_words "${MOD_PKGS[${id}]}")
+    else
+      case "${id}" in
+        base) pkgs=(ca-certificates curl gnupg jq unzip ufw fail2ban unattended-upgrades) ;;
+        python) pkgs=(build-essential python3-venv python3-dev pkg-config) ;;
+        nginx) pkgs=(nginx) ;;
+        mysql) pkgs=(mysql-server) ;;
+        postgres) pkgs=(postgresql postgresql-contrib) ;;
+        samba) pkgs=(samba smbclient cifs-utils) ;;
+        nextcloud) pkgs=(apache2 mariadb-server redis-server) ;;
+        docker) pkgs=(docker-ce docker.io) ;;
+        ops) pkgs=(logrotate) ;;
+        *) pkgs=() ;;
+      esac
+    fi
     for pkg in "${pkgs[@]}"; do
       printf '%s %s: %s\n' "${id}" "${pkg}" "$(repo_policy_info "${pkg}")"
     done
@@ -2122,6 +2607,11 @@ main() {
   fi
   install_traps
   init_builtin_modules
+  if [[ "${LIST_MODULES}" -eq 1 ]]; then
+    load_dropins
+    list_modules
+    return 0
+  fi
   if [[ -n "${ROLLBACK_TS}" ]]; then
     resolve_target_user
     require_root_for_mutation
@@ -2156,13 +2646,12 @@ main() {
   require_root_for_mutation
   log_info "Phase APPLY"
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    local id fn
+    local id
     for id in "${MOD_ORDER[@]}"; do
       [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]] || continue
       CURRENT_MODULE="${id}"
       MOD_STATUS["${id}"]="RUN"
-      fn="${MOD_APPLY[${id}]}"
-      "${fn}"
+      module_invoke "${id}" apply
       MOD_STATUS["${id}"]="OK"
     done
     CURRENT_MODULE=""
