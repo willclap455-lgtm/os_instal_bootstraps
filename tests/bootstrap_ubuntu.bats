@@ -249,6 +249,78 @@ EOF
   grep -q '^THEME=' "${profile}"
 }
 
+@test "failing sshd -T does not abort preflight" {
+  local fakebin="${BATS_TEST_TMPDIR}/fakebin"
+  mkdir -p "${fakebin}"
+  cat >"${fakebin}/sshd" <<'EOF'
+#!/bin/sh
+echo "sshd: no hostkeys available -- exiting." >&2
+exit 1
+EOF
+  chmod +x "${fakebin}/sshd"
+  run env PATH="${fakebin}:${PATH}" bash "${SCRIPT}" --dry-run --no-tui --select base --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"Detected SSH port:"* ]]
+  [[ "${output}" == *"Dry-run complete"* ]]
+}
+
+@test "--tui draws the checklist on a pty and accepts quit" {
+  run python3 - "${SCRIPT}" <<'PY'
+import os, pty, select, sys, time
+
+script = sys.argv[1]
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm"
+    os.execvp("bash", ["bash", script, "--tui", "--dry-run", "--theme", "mono"])
+
+buf = b""
+deadline = time.time() + 8
+saw_ui = False
+while time.time() < deadline:
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    if fd in ready:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if b"[X]" in buf or b"[ ]" in buf or b"bootstrap-ubuntu" in buf:
+            saw_ui = True
+            os.write(fd, b"q")
+            break
+
+# Drain remaining output after quit.
+end = time.time() + 3
+while time.time() < end:
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    if fd not in ready:
+        continue
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+
+try:
+    os.close(fd)
+except OSError:
+    pass
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(buf)
+if not saw_ui:
+    sys.stderr.write("TUI checklist was not rendered\n")
+    sys.exit(1)
+sys.exit(0 if os.WIFEXITED(status) else 1)
+PY
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"[X]"* || "${output}" == *"[ ]"* || "${output}" == *"bootstrap-ubuntu"* ]]
+}
+
 @test "drop-in directory can register an extra module" {
   cat >"${BOOTSTRAP_DROPIN_DIR}/hello.sh" <<'EOF'
 probe_hello() { MOD_STATUS[hello]="PROBE"; }

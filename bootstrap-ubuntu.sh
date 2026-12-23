@@ -301,7 +301,7 @@ detect_resources() {
   disk_kb="$(df -Pk / | awk 'NR==2 {print $4}')"
   DISK_FREE_MB=$((disk_kb / 1024))
   HOST_NAME="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo unknown)"
-  HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
   if [[ -z "${HOST_IP}" ]]; then
     HOST_IP="n/a"
   fi
@@ -338,15 +338,39 @@ resolve_target_user() {
   log_info "Target user: ${TARGET_USER} home=${TARGET_HOME}"
 }
 
-detect_ssh_port() {
-  local port=""
+resolve_sshd_bin() {
   if have_cmd sshd; then
-    port="$(sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print $2; exit}')"
+    command -v sshd
+    return 0
+  fi
+  local candidate
+  for candidate in /usr/sbin/sshd /usr/bin/sshd; do
+    if [[ -x "${candidate}" ]]; then
+      printf '%s' "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ssh_port_from_text() {
+  awk 'tolower($1)=="port" && $2 ~ /^[0-9]+$/ { print $2; exit }'
+}
+
+detect_ssh_port() {
+  local port="" sshd_bin="" dump=""
+  # sshd -T commonly fails on desktops with missing host keys. Never abort preflight for that.
+  sshd_bin="$(resolve_sshd_bin || true)"
+  if [[ -n "${sshd_bin}" ]]; then
+    dump="$("${sshd_bin}" -T 2>/dev/null || true)"
+    if [[ -n "${dump}" ]]; then
+      port="$(printf '%s\n' "${dump}" | ssh_port_from_text || true)"
+    fi
   fi
   if [[ -z "${port}" && -r /etc/ssh/sshd_config ]]; then
-    port="$(awk 'tolower($1)=="port" && $2 ~ /^[0-9]+$/ {print $2; exit}' /etc/ssh/sshd_config)"
+    port="$(ssh_port_from_text </etc/ssh/sshd_config || true)"
   fi
-  if [[ -z "${port}" ]]; then
+  if [[ ! "${port}" =~ ^[0-9]+$ ]]; then
     port="22"
   fi
   SSH_PORT="${port}"
@@ -473,11 +497,17 @@ tui_restore() {
 }
 
 tui_enter() {
-  if have_cmd tput; then
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    die "TUI requires a terminal on stdin and stdout"
+  fi
+  if have_cmd tput && [[ "${TERM:-dumb}" != "dumb" ]]; then
     tput smcup 2>/dev/null || printf '\033[?1049h'
     tput civis 2>/dev/null || printf '\033[?25l'
   else
     printf '\033[?1049h\033[?25l'
+  fi
+  if have_cmd stty; then
+    stty -echo -icanon min 1 time 0 2>/dev/null || true
   fi
   TUI_ACTIVE=1
 }
@@ -623,13 +653,13 @@ tui_read_key() {
   local key="" seq=""
   local old_ifs="${IFS}"
   IFS=
-  if ! read -rsn1 key; then
+  if ! read -rsn1 key </dev/tty; then
     IFS="${old_ifs}"
     printf 'q'
     return 0
   fi
   if [[ "${key}" == $'\x1b' ]]; then
-    read -rsn2 -t 0.08 seq || true
+    read -rsn2 -t 0.08 seq </dev/tty || true
     key="${key}${seq}"
   fi
   IFS="${old_ifs}"
@@ -1133,8 +1163,8 @@ repo_policy_info() {
   local pkg="$1"
   local out installed candidate
   out="$(apt-cache policy "${pkg}" 2>/dev/null || true)"
-  installed="$(printf '%s\n' "${out}" | awk '/Installed:/ {print $2; exit}')"
-  candidate="$(printf '%s\n' "${out}" | awk '/Candidate:/ {print $2; exit}')"
+  installed="$(printf '%s\n' "${out}" | awk '/Installed:/ {print $2; exit}' || true)"
+  candidate="$(printf '%s\n' "${out}" | awk '/Candidate:/ {print $2; exit}' || true)"
   [[ -z "${installed}" ]] && installed="(none)"
   [[ -z "${candidate}" ]] && candidate="(none)"
   POLICY_INSTALLED["${pkg}"]="${installed}"
