@@ -36,11 +36,11 @@ Non-interactive runs (`--no-tui` or no TTY) require `--select`, `--profile`, or 
 
 TUI keys: `Up`/`Down` or `j`/`k`, `PgUp`/`PgDn`, `Space` toggle, `m` cycle repo mode (`AUTO`/`DISTRO`/`VENDOR`), `e` choose PHP extensions on the `php` row, `p` cycle preset (`dev`/`edge`/`db`/`directory`/`mail`/`media`), `a` all, `n` none, `d` preview, `Enter` confirm, `q` quit.
 
-Default-on modules are the safe baseline: `base`, `cli`, `python`, and `ops`. Everything else is in the catalog and starts unchecked.
+The checklist starts with every box empty, then marks `[X]` on modules already installed on the host. Space toggles a row. Presets, `--select`, and `--profile` still replace that starting selection.
 
 Each run refreshes apt indexes on apply, then installs the current candidate for every selected package. Vendor tools resolve the current release at runtime: Nextcloud `latest.zip`, the uv installer, AWS CLI v2 from `awscli.amazonaws.com`, and the Origin CLI `latest` channel. `--dry-run` reports candidates from the existing apt indexes and does not refresh them.
 
-PHP defaults to `mysql,xml,curl,gd,mbstring,zip,intl`. Override with `--php-ext` or, in the TUI, move to `php` and press `e`.
+PHP extensions start unchecked unless that extension package is already installed. Override with `--php-ext` or, in the TUI, move to `php` and press `e`.
 
 ### Catalog categories
 

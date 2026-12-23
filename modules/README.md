@@ -16,6 +16,8 @@ register_module "hello" "Hello drop-in" "example custom module" 0 \
   probe_hello plan_hello apply_hello verify_hello "custom"
 ```
 
+The checklist starts unchecked, then marks `[X]` on modules already installed. A package drop-in is treated as installed when its first package is present. A custom drop-in can add `installed_hello()` and return success when that module is already on the host.
+
 Jellyfin and Plex in the built-in catalog are fuller examples: they probe a vendor Release file, write a deb822 `.sources` entry plus keyring, then install and enable the service. The live drop-ins in this folder reuse those helpers and register the same ids, so the menu shows one `Jellyfin` row and one `Plex` row:
 
 ```bash

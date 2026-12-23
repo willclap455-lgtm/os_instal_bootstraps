@@ -129,11 +129,30 @@ load_script() {
 
 @test "toggle state flips module selection" {
   load_script
+  [ "${MOD_SELECTED[base]}" -eq 0 ]
+  [ "${MOD_SELECTED[cli]}" -eq 0 ]
+  [ "${MOD_SELECTED[python]}" -eq 0 ]
+  [ "${MOD_SELECTED[ops]}" -eq 0 ]
+  mod_toggle base
   [ "${MOD_SELECTED[base]}" -eq 1 ]
   mod_toggle base
   [ "${MOD_SELECTED[base]}" -eq 0 ]
-  mod_toggle base
-  [ "${MOD_SELECTED[base]}" -eq 1 ]
+}
+
+@test "installed modules start checked and missing modules stay unchecked" {
+  load_script
+  scan_installed_modules
+  if dpkg-query -W -f='${Status}' mysql-server 2>/dev/null | grep -q 'install ok installed'; then
+    [ "${MOD_SELECTED[mysql]}" -eq 1 ]
+  fi
+  if dpkg-query -W -f='${Status}' jellyfin 2>/dev/null | grep -q 'install ok installed'; then
+    [ "${MOD_SELECTED[Jellyfin]}" -eq 1 ]
+  fi
+  if ! dpkg-query -W -f='${Status}' nginx 2>/dev/null | grep -q 'install ok installed'; then
+    [ "${MOD_SELECTED[nginx]}" -eq 0 ]
+  fi
+  [ "${MOD_DEFAULT[base]}" -eq 0 ]
+  [ "${MOD_DEFAULT[ops]}" -eq 0 ]
 }
 
 @test "select all and select none update every module" {
