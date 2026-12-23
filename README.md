@@ -54,7 +54,7 @@ PHP defaults to `mysql,xml,curl,gd,mbstring,zip,intl`. Override with `--php-ext`
 - **containers** — Docker CE, Podman, LXC, Libvirt/KVM
 - **network** — WireGuard, OpenVPN, strongSwan, BIND9, Unbound, dnsmasq, Kea DHCP, NFS, Avahi, SNMP, Keepalived, FRR, BIRD, Nmap, tcpdump
 - **media** — FFmpeg, PipeWire/ALSA, SoX, ImageMagick, MediaInfo, yt-dlp, MPD, Icecast, VLC, OBS Studio, Jellyfin, Plex
-- **monitor** — Cockpit, Netdata, Prometheus node exporter, Zabbix agent, Glances
+- **monitor** — Cockpit, Netdata, Prometheus node exporter, Zabbix agent, Glances, Nagios Core, Nagios XI
 - **ops** — journald limits and logrotate
 
 Target user is `SUDO_USER` when set; otherwise the current user (with a warning if that user is root).
@@ -70,13 +70,17 @@ Target user is `SUDO_USER` when set; otherwise the current user (with a warning 
 - Interrupted runs restore the terminal, release the lock, and mark the active module `FAIL`
 - UFW allows the detected SSH port before enable
 
+A module failure is recorded and the installer continues with the remaining selected modules. The end summary lists every failure and the rollback command for that run.
+
 Rollback a run:
 
 ```bash
 sudo ./bootstrap-ubuntu.sh --rollback 20261223T060300Z
 ```
 
-The timestamp is the `RUN_ID` printed in the summary and used as the backup directory name.
+The timestamp is the `RUN_ID` printed in the summary and used as the backup directory name. The same command is repeated in the end-of-run summary.
+
+Nagios Core installs the current distro `nagios4` packages. Nagios XI downloads the current `xi-latest.tar.gz` and runs the vendor installer non-interactively. The current XI installer supports Ubuntu 22.04 and 24.04; on other releases the XI module is recorded as a failure and the rest of the run continues. Selecting both skips Core because XI ships its own Core engine.
 
 Environment overrides for staged or test runs: `BOOTSTRAP_STATE_DIR`, `BOOTSTRAP_BACKUP_DIR`, `BOOTSTRAP_LOG_DIR`, `BOOTSTRAP_DROPIN_DIR`, `BOOTSTRAP_LOCK_FILE`, `BOOTSTRAP_APT_KEYRING_DIR`, `BOOTSTRAP_APT_SOURCES_DIR`.
 
