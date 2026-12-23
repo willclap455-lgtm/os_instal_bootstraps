@@ -27,6 +27,8 @@ register_module "jellyfin-local" "Jellyfin local" "drop-in wrapper around the ve
   probe_jellyfin_local plan_jellyfin_local apply_jellyfin_local verify_jellyfin_local "media"
 ```
 
+AWS CLI and Origin CLI are vendor-installer examples: they download the current release at apply time, then install or update. PHP is a selectable-extension example: `--php-ext mysql,redis` or TUI key `e` on the `php` row.
+
 Or register a package bundle:
 
 ```bash
