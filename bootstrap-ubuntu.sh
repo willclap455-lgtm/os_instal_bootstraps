@@ -108,13 +108,13 @@ declare -ga PHP_EXT_ORDER=(
 )
 declare -gA PHP_EXT_SELECTED=()
 declare -gA PHP_EXT_DEFAULT=()
-PHP_EXT_DEFAULT[mysql]=1
-PHP_EXT_DEFAULT[xml]=1
-PHP_EXT_DEFAULT[curl]=1
-PHP_EXT_DEFAULT[gd]=1
-PHP_EXT_DEFAULT[mbstring]=1
-PHP_EXT_DEFAULT[zip]=1
-PHP_EXT_DEFAULT[intl]=1
+PHP_EXT_DEFAULT[mysql]=0
+PHP_EXT_DEFAULT[xml]=0
+PHP_EXT_DEFAULT[curl]=0
+PHP_EXT_DEFAULT[gd]=0
+PHP_EXT_DEFAULT[mbstring]=0
+PHP_EXT_DEFAULT[zip]=0
+PHP_EXT_DEFAULT[intl]=0
 
 # Plan / review buffers
 declare -ga PLAN_LINES=()
@@ -911,10 +911,7 @@ mod_cycle_preset() {
 }
 
 apply_profile_defaults() {
-  local id
-  for id in "${MOD_ORDER[@]}"; do
-    MOD_SELECTED["${id}"]="${MOD_DEFAULT[${id}]:-0}"
-  done
+  scan_installed_modules
 }
 
 apply_named_profile() {
@@ -1942,8 +1939,27 @@ verify_nginx() {
 
 # --- mysql / mariadb replacement ---
 
+declare -gA PKG_INSTALLED=()
+PKG_CACHE_READY=0
+
+load_installed_pkg_cache() {
+  local pkg status
+  PKG_INSTALLED=()
+  while IFS=$'\t' read -r pkg status; do
+    [[ -z "${pkg}" ]] && continue
+    if [[ "${status}" == "install ok installed" ]]; then
+      PKG_INSTALLED["${pkg}"]=1
+    fi
+  done < <(dpkg-query -W -f='${Package}\t${Status}\n' 2>/dev/null || true)
+  PKG_CACHE_READY=1
+}
+
 pkg_is_installed() {
   local status
+  if [[ "${PKG_CACHE_READY}" -eq 1 ]]; then
+    [[ "${PKG_INSTALLED[$1]:-0}" -eq 1 ]]
+    return $?
+  fi
   status="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)"
   [[ "${status}" == "install ok installed" ]]
 }
@@ -1958,6 +1974,113 @@ mysql_server_installed() {
 
 mariadb_server_installed() {
   pkg_is_installed mariadb-server || pkg_is_installed mariadb-server-core
+}
+
+pkg_module_installed() {
+  local id="$1"
+  local pkg=""
+  while IFS= read -r pkg; do
+    [[ -z "${pkg}" ]] && continue
+    pkg_is_installed "${pkg}"
+    return $?
+  done < <(split_words "${MOD_PKGS[${id}]:-}")
+  return 1
+}
+
+module_is_installed() {
+  local id="$1"
+  local detector="installed_${id}"
+  if declare -F "${detector}" >/dev/null 2>&1; then
+    "${detector}"
+    return $?
+  fi
+  case "${id}" in
+    base)
+      pkg_is_installed ufw && pkg_is_installed fail2ban
+      return $?
+      ;;
+    python)
+      pkg_is_installed python3-venv
+      return $?
+      ;;
+    awscli)
+      have_cmd aws
+      return $?
+      ;;
+    origin)
+      if [[ -n "${TARGET_HOME}" && -x "${TARGET_HOME}/.local/bin/origin" ]]; then
+        return 0
+      fi
+      have_cmd origin
+      return $?
+      ;;
+    php)
+      pkg_is_installed php-cli || pkg_is_installed php
+      return $?
+      ;;
+    nginx)
+      pkg_is_installed nginx || pkg_is_installed nginx-core
+      return $?
+      ;;
+    mysql)
+      mysql_server_installed
+      return $?
+      ;;
+    postgres)
+      pkg_is_installed postgresql
+      return $?
+      ;;
+    samba)
+      pkg_is_installed samba
+      return $?
+      ;;
+    nextcloud)
+      [[ -f /var/www/nextcloud/index.php ]]
+      return $?
+      ;;
+    docker)
+      pkg_is_installed docker-ce || pkg_is_installed docker.io
+      return $?
+      ;;
+    Jellyfin | jellyfin)
+      pkg_is_installed jellyfin
+      return $?
+      ;;
+    Plex | plex)
+      pkg_is_installed plexmediaserver
+      return $?
+      ;;
+    nagioscore)
+      pkg_is_installed nagios4
+      return $?
+      ;;
+    nagiosxi)
+      [[ -d /usr/local/nagiosxi ]]
+      return $?
+      ;;
+    ops)
+      [[ -f /etc/systemd/journald.conf.d/bootstrap.conf ]]
+      return $?
+      ;;
+  esac
+  if [[ "${MOD_KIND[${id}]:-}" == "pkg" ]]; then
+    pkg_module_installed "${id}"
+    return $?
+  fi
+  return 1
+}
+
+scan_installed_modules() {
+  local id
+  load_installed_pkg_cache
+  mod_select_none
+  for id in "${MOD_ORDER[@]}"; do
+    if module_is_installed "${id}"; then
+      MOD_SELECTED["${id}"]=1
+    fi
+  done
+  php_ext_scan_installed
+  log_info "Checked modules already installed on this host"
 }
 
 module_selected() {
@@ -2551,7 +2674,42 @@ php_ext_init_defaults() {
     return 0
   fi
   for ext in "${PHP_EXT_ORDER[@]}"; do
-    PHP_EXT_SELECTED["${ext}"]="${PHP_EXT_DEFAULT[${ext}]:-0}"
+    PHP_EXT_SELECTED["${ext}"]=0
+  done
+}
+
+php_ext_is_installed() {
+  local ext="$1"
+  local pkg=""
+  if pkg_is_installed "php-${ext}"; then
+    return 0
+  fi
+  if [[ "${PKG_CACHE_READY}" -eq 1 ]]; then
+    for pkg in "${!PKG_INSTALLED[@]}"; do
+      if [[ "${pkg}" == php*-"${ext}" ]]; then
+        return 0
+      fi
+    done
+    return 1
+  fi
+  if pkg="$(php_ext_resolve_pkg "${ext}")"; then
+    pkg_is_installed "${pkg}"
+    return $?
+  fi
+  return 1
+}
+
+php_ext_scan_installed() {
+  local ext
+  if [[ "${PHP_EXT_EXPLICIT}" -eq 1 ]]; then
+    return 0
+  fi
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    if php_ext_is_installed "${ext}"; then
+      PHP_EXT_SELECTED["${ext}"]=1
+    else
+      PHP_EXT_SELECTED["${ext}"]=0
+    fi
   done
 }
 
@@ -3071,9 +3229,9 @@ verify_nagiosxi() {
 init_builtin_modules() {
   MOD_ORDER=()
 
-  register_module "base" "Base hardening" "certs curl gnupg ufw fail2ban unattended" 1 \
+  register_module "base" "Base hardening" "certs curl gnupg ufw fail2ban unattended" 0 \
     probe_base plan_base apply_base verify_base "hardening"
-  register_pkg_module "cli" "Core CLI" "tmux htop git vim rsync dnsutils" 1 "core" \
+  register_pkg_module "cli" "Core CLI" "tmux htop git vim rsync dnsutils" 0 "core" \
     "tmux htop btop tree rsync git vim nano wget net-tools dnsutils traceroute mtr-tiny lsof strace ncdu zip p7zip-full" ""
   register_pkg_module "sshd" "OpenSSH server" "openssh-server" 0 "core" "openssh-server" "ssh"
   register_pkg_module "chrony" "Time sync" "chrony NTP" 0 "core" "chrony" "chrony"
@@ -3089,7 +3247,7 @@ init_builtin_modules() {
   register_pkg_module "lynis" "Lynis" "host auditing" 0 "hardening" "lynis" ""
   register_pkg_module "rkhunter" "rkhunter" "rootkit hunter" 0 "hardening" "rkhunter" ""
 
-  register_module "python" "Python toolchain" "venv headers uv pyenv for target user" 1 \
+  register_module "python" "Python toolchain" "venv headers uv pyenv for target user" 0 \
     probe_python plan_python apply_python verify_python "languages"
   register_pkg_module "node" "Node.js" "nodejs npm" 0 "languages" "nodejs npm" ""
   register_pkg_module "golang" "Go" "golang-go" 0 "languages" "golang-go" ""
@@ -3181,7 +3339,7 @@ init_builtin_modules() {
   register_module "nagiosxi" "Nagios XI" "latest Nagios XI tarball installer" 0 \
     probe_nagiosxi plan_nagiosxi apply_nagiosxi verify_nagiosxi "monitor"
 
-  register_module "ops" "Ops hygiene" "journald limits logrotate summary" 1 \
+  register_module "ops" "Ops hygiene" "journald limits logrotate summary" 0 \
     probe_ops plan_ops apply_ops verify_ops "ops"
 }
 
@@ -3519,6 +3677,7 @@ confirm_review() {
 
 select_phase() {
   log_info "Phase SELECT"
+  scan_installed_modules
   if [[ -n "${IMPORT_PROFILE_PATH}" ]]; then
     import_profile "${IMPORT_PROFILE_PATH}"
   fi
@@ -3611,7 +3770,7 @@ main() {
   state_init
   load_dropins
   if [[ -n "${EXPORT_PROFILE_PATH}" && -z "${SELECT_CSV}" && -z "${PROFILE}" && "${MODE_TUI}" == "no" ]]; then
-    apply_profile_defaults
+    scan_installed_modules
   fi
   select_phase
   if [[ -n "${EXPORT_PROFILE_PATH}" ]]; then
