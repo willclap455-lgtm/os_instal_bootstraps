@@ -6,7 +6,7 @@
 
 ## === SECTION 00: CONFIG & GLOBALS ===
 
-BOOTSTRAP_VERSION="1.2.0"
+BOOTSTRAP_VERSION="1.3.0"
 BOOTSTRAP_NAME="bootstrap-ubuntu"
 
 # Production paths (override with BOOTSTRAP_* for tests and staged runs).
@@ -50,6 +50,8 @@ PRESET_NAME=""
 INTERRUPT_MARKED=0
 PHP_EXT_CSV=""
 PHP_EXT_EXPLICIT=0
+FAIL_COUNT=0
+declare -ga FAIL_NOTES=()
 
 # Resolved environment
 OS_ID=""
@@ -230,6 +232,22 @@ die() {
   log_error "$@"
   printf 'bootstrap-ubuntu: %s\n' "$(join_args "$@")" >&2
   exit 1
+}
+
+module_fail() {
+  log_error "$@"
+  return 1
+}
+
+record_module_failure() {
+  local id="$1"
+  local phase="$2"
+  local rc="$3"
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+  FAIL_NOTES+=("${id}: ${phase} failed (exit ${rc})")
+  MOD_STATUS["${id}"]="FAIL"
+  state_set_module "${id}" "FAIL" || true
+  log_error "Module ${id} failed during ${phase}; continuing with the remaining modules"
 }
 
 have_cmd() {
@@ -1692,11 +1710,16 @@ apply_base() {
   fi
   ufw allow "${SSH_PORT}/tcp" comment "bootstrap-ubuntu ssh" || true
   if ! ufw status | grep -Eq "(${SSH_PORT}/tcp|${SSH_PORT}).*ALLOW" && ! ufw show added | grep -q "${SSH_PORT}"; then
-    die "Refusing to enable ufw: SSH port ${SSH_PORT} is not allowed"
+    module_fail "Refusing to enable ufw: SSH port ${SSH_PORT} is not allowed"
+    return 1
   fi
-  ufw --force enable
+  if ! ufw --force enable; then
+    module_fail "ufw --force enable failed"
+    return 1
+  fi
   if ! ufw status | grep -q "Status: active"; then
-    die "ufw failed to become active"
+    module_fail "ufw failed to become active"
+    return 1
   fi
   printf '%s\n' "[sshd]
 enabled = true
@@ -1790,7 +1813,8 @@ nginx_vendor_or_distro() {
     "https://nginx.org/keys/nginx_signing.key" "${OS_ARCH}" || rc=$?
   if [[ "${rc}" -eq 2 ]]; then
     if [[ "${mode}" == "VENDOR" ]]; then
-      die "nginx vendor repo requested but suite ${OS_CODENAME} is unavailable"
+      module_fail "nginx vendor repo requested but suite ${OS_CODENAME} is unavailable"
+      return 1
     fi
     log_warn "nginx: using distro package"
     MOD_REPO_EFFECTIVE[nginx]="DISTRO"
@@ -1928,7 +1952,8 @@ docker_vendor_or_distro() {
     "https://download.docker.com/linux/ubuntu/gpg" "${OS_ARCH}" || rc=$?
   if [[ "${rc}" -eq 2 ]]; then
     if [[ "${mode}" == "VENDOR" ]]; then
-      die "docker vendor repo requested but suite ${OS_CODENAME} is unavailable"
+      module_fail "docker vendor repo requested but suite ${OS_CODENAME} is unavailable"
+      return 1
     fi
     log_warn "docker: using distro packages docker.io"
     MOD_REPO_EFFECTIVE[docker]="DISTRO"
@@ -2262,11 +2287,13 @@ vendor_media_repo() {
     return "${rc}"
   fi
   if [[ "${mode}" == "VENDOR" ]]; then
-    die "${id} vendor repo requested but suite ${suites} is unavailable"
+    module_fail "${id} vendor repo requested but suite ${suites} is unavailable"
+    return 1
   fi
   candidate="$(apt-cache policy "${pkg}" 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
   if [[ -z "${candidate}" || "${candidate}" == "(none)" ]]; then
-    die "${id}: vendor repo unavailable and ${pkg} is not in the distro archive"
+    module_fail "${id}: vendor repo unavailable and ${pkg} is not in the distro archive"
+    return 1
   fi
   log_warn "${id}: using distro package ${pkg}"
   MOD_REPO_EFFECTIVE["${id}"]="DISTRO"
@@ -2625,14 +2652,17 @@ aws_cli_arch() {
   case "$(uname -m)" in
     x86_64 | amd64) printf '%s' "x86_64" ;;
     aarch64 | arm64) printf '%s' "aarch64" ;;
-    *) die "AWS CLI v2 does not support architecture $(uname -m)" ;;
+    *)
+      module_fail "AWS CLI v2 does not support architecture $(uname -m)"
+      return 1
+      ;;
   esac
 }
 
 probe_awscli() {
   local arch url
   MOD_STATUS[awscli]="PROBE"
-  arch="$(aws_cli_arch)"
+  arch="$(aws_cli_arch)" || return 1
   url="https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip"
   if repo_probe_url "${url}" "${PROBE_TIMEOUT}"; then
     log_info "awscli latest installer is reachable at ${url}"
@@ -2645,13 +2675,15 @@ probe_awscli() {
 }
 
 plan_awscli() {
-  plan_add "awscli: download the current AWS CLI v2 zip for $(aws_cli_arch) and install or update /usr/local/aws-cli"
+  local arch
+  arch="$(aws_cli_arch || printf '%s' "unsupported")"
+  plan_add "awscli: download the current AWS CLI v2 zip for ${arch} and install or update /usr/local/aws-cli"
 }
 
 apply_awscli() {
   local arch url tmp
   pkg_install curl unzip ca-certificates
-  arch="$(aws_cli_arch)"
+  arch="$(aws_cli_arch)" || return 1
   url="https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip"
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log_info "DRY-RUN: download latest AWS CLI v2 from ${url}"
@@ -2751,6 +2783,127 @@ ensure_runtime_indexes() {
 report_runtime_candidates() {
   log_info "Runtime candidate versions for selected modules"
   check_updates_report
+}
+
+# --- nagios core / xi ---
+
+preseed_nagios_core() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    return 0
+  fi
+  if ! have_cmd debconf-set-selections; then
+    return 0
+  fi
+  printf '%s\n' \
+    "nagios4-cgi nagios4/adminpassword password bootstrap-ubuntu" \
+    "nagios4-cgi nagios4/adminpassword-repeat password bootstrap-ubuntu" \
+    | debconf-set-selections
+}
+
+probe_nagioscore() {
+  MOD_STATUS[nagioscore]="PROBE"
+  repo_policy_info "nagios4" >/dev/null || true
+  log_info "nagioscore nagios4: $(repo_policy_info nagios4)"
+}
+
+plan_nagioscore() {
+  if [[ "${MOD_SELECTED[nagiosxi]:-0}" -eq 1 ]]; then
+    plan_add "nagioscore: skipped because nagiosxi is also selected; XI ships its own Core engine"
+    return 0
+  fi
+  plan_add "nagioscore: install current nagios4 monitoring-plugins nagios-nrpe-plugin"
+  plan_add "nagioscore: enable nagios4 and the CGI web UI that the distro package provides"
+}
+
+apply_nagioscore() {
+  if [[ "${MOD_SELECTED[nagiosxi]:-0}" -eq 1 ]]; then
+    log_warn "nagioscore: skipped because nagiosxi is selected"
+    return 0
+  fi
+  preseed_nagios_core
+  pkg_install nagios4 nagios4-cgi monitoring-plugins nagios-nrpe-plugin
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: enable CGI and nagios4"
+    return 0
+  fi
+  if have_cmd a2enmod; then
+    a2enmod cgi >/dev/null || true
+  fi
+  systemctl enable --now nagios4
+  if systemctl list-unit-files apache2.service >/dev/null 2>&1; then
+    systemctl enable --now apache2 || true
+    systemctl reload apache2 || systemctl restart apache2 || true
+  fi
+}
+
+verify_nagioscore() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify nagioscore"
+    return 0
+  fi
+  if [[ "${MOD_SELECTED[nagiosxi]:-0}" -eq 1 ]]; then
+    return 0
+  fi
+  systemctl is-active --quiet nagios4
+}
+
+nagiosxi_os_supported() {
+  case "${OS_VERSION_ID}" in
+    22.04 | 24.04) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+probe_nagiosxi() {
+  MOD_STATUS[nagiosxi]="PROBE"
+  if repo_probe_url "https://assets.nagios.com/downloads/nagiosxi/xi-latest.tar.gz" "${PROBE_TIMEOUT}"; then
+    log_info "nagiosxi latest tarball is reachable"
+  else
+    log_warn "nagiosxi latest tarball probe failed"
+  fi
+  if ! nagiosxi_os_supported; then
+    log_warn "Nagios XI current installer supports Ubuntu 22.04 and 24.04; this host is ${OS_VERSION_ID}"
+  fi
+}
+
+plan_nagiosxi() {
+  plan_add "nagiosxi: download https://assets.nagios.com/downloads/nagiosxi/xi-latest.tar.gz and run fullinstall --non-interactive"
+  if ! nagiosxi_os_supported; then
+    plan_add "nagiosxi: current XI installer does not list Ubuntu ${OS_VERSION_ID}; apply will record a failure and continue"
+  fi
+}
+
+apply_nagiosxi() {
+  local tmp
+  if ! nagiosxi_os_supported; then
+    module_fail "Nagios XI current installer does not support Ubuntu ${OS_VERSION_ID}"
+    return 1
+  fi
+  if dpkg -s nagios4 >/dev/null 2>&1; then
+    module_fail "Nagios XI requires a clean host and cannot be installed beside nagios4"
+    return 1
+  fi
+  pkg_install curl tar ca-certificates
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: download latest Nagios XI tarball and run ./fullinstall --non-interactive"
+    return 0
+  fi
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/nagiosxi.XXXXXX")"
+  curl -fsSL "https://assets.nagios.com/downloads/nagiosxi/xi-latest.tar.gz" -o "${tmp}/xi-latest.tar.gz"
+  tar -xzf "${tmp}/xi-latest.tar.gz" -C "${tmp}"
+  (
+    cd "${tmp}/nagiosxi"
+    ./fullinstall --non-interactive
+  )
+  rm -rf "${tmp}"
+}
+
+verify_nagiosxi() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify nagiosxi"
+    return 0
+  fi
+  [[ -d /usr/local/nagiosxi ]]
 }
 
 init_builtin_modules() {
@@ -2861,6 +3014,10 @@ init_builtin_modules() {
   register_pkg_module "prometheus" "Prometheus node" "prometheus-node-exporter" 0 "monitor" "prometheus-node-exporter" "prometheus-node-exporter"
   register_pkg_module "zabbix" "Zabbix agent" "zabbix-agent" 0 "monitor" "zabbix-agent" "zabbix-agent"
   register_pkg_module "glances" "Glances" "system monitor" 0 "monitor" "glances" ""
+  register_module "nagioscore" "Nagios Core" "distro nagios4 monitoring server" 0 \
+    probe_nagioscore plan_nagioscore apply_nagioscore verify_nagioscore "monitor"
+  register_module "nagiosxi" "Nagios XI" "latest Nagios XI tarball installer" 0 \
+    probe_nagiosxi plan_nagiosxi apply_nagiosxi verify_nagiosxi "monitor"
 
   register_module "ops" "Ops hygiene" "journald limits logrotate summary" 1 \
     probe_ops plan_ops apply_ops verify_ops "ops"
@@ -2880,6 +3037,14 @@ dispatch_modules() {
   local id rc
   for id in "${MOD_ORDER[@]}"; do
     [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]] || continue
+    if [[ "${phase}" == "verify" ]] && [[ "${MOD_STATUS[${id}]:-}" == "FAIL" ]]; then
+      log_warn "Skipping verify for ${id}; apply already failed"
+      continue
+    fi
+    if [[ "${phase}" == "apply" ]] && [[ "${MOD_STATUS[${id}]:-}" == "FAIL" ]]; then
+      log_warn "Probe failed for ${id}; still attempting apply"
+      MOD_STATUS["${id}"]="WAIT"
+    fi
     CURRENT_MODULE="${id}"
     MOD_STATUS["${id}"]="$(printf '%s' "${phase}" | tr '[:lower:]' '[:upper:]')"
     if [[ "${phase}" == "probe" ]]; then
@@ -2891,14 +3056,15 @@ dispatch_modules() {
     rc=0
     module_invoke "${id}" "${phase}" || rc=$?
     if [[ "${rc}" -ne 0 ]]; then
-      MOD_STATUS["${id}"]="FAIL"
-      state_set_module "${id}" "FAIL"
+      record_module_failure "${id}" "${phase}" "${rc}"
       CURRENT_MODULE=""
-      die "Module ${id} failed during ${phase}"
+      continue
     fi
     if [[ "${phase}" == "verify" ]]; then
       MOD_STATUS["${id}"]="OK"
       state_set_module "${id}" "OK"
+    elif [[ "${phase}" == "apply" && "${DRY_RUN}" -eq 1 ]]; then
+      MOD_STATUS["${id}"]="OK"
     elif [[ "${phase}" == "probe" ]]; then
       MOD_STATUS["${id}"]="WAIT"
     fi
@@ -3150,6 +3316,8 @@ check_updates_report() {
         origin) pkgs=(curl) ;;
         jellyfin) pkgs=(jellyfin) ;;
         plex) pkgs=(plexmediaserver) ;;
+        nagioscore) pkgs=(nagios4 nagios4-cgi monitoring-plugins) ;;
+        nagiosxi) pkgs=(curl tar) ;;
         docker) pkgs=(docker-ce docker.io) ;;
         ops) pkgs=(logrotate) ;;
         *) pkgs=() ;;
@@ -3216,18 +3384,30 @@ select_phase() {
 
 report_phase() {
   log_info "Phase REPORT"
-  local id
+  local id note
   printf '\n=== bootstrap-ubuntu summary run_id=%s ===\n' "${RUN_ID}"
   for id in "${MOD_ORDER[@]}"; do
     printf '  %-8s selected=%s status=%s repo=%s\n' \
       "${id}" "${MOD_SELECTED[${id}]:-0}" "$(state_get_module "${id}")" "${MOD_REPO_MODE[${id}]:-AUTO}"
   done
+  if ((FAIL_COUNT > 0)); then
+    printf '\nFailures (%s). Remaining selected modules were still attempted.\n' "${FAIL_COUNT}"
+    for note in "${FAIL_NOTES[@]}"; do
+      printf '  - %s\n' "${note}"
+    done
+  else
+    printf '\nNo module failures recorded.\n'
+  fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf 'Dry-run complete. No system files were modified.\n'
+    printf 'Rollback note: a real run stores file backups under /var/backups/bootstrap-ubuntu/<RUN_ID>/.\n'
+    printf 'Restore them with: sudo ./bootstrap-ubuntu.sh --rollback <RUN_ID>\n'
   else
     printf 'Log: %s\n' "${LOG_FILE}"
     printf 'Backups: %s\n' "${RUN_BACKUP_DIR}"
     printf 'State: %s\n' "${STATE_FILE}"
+    printf 'Rollback note: restore files from this run with:\n'
+    printf '  sudo ./bootstrap-ubuntu.sh --rollback %s\n' "${RUN_ID}"
   fi
 }
 
@@ -3258,6 +3438,7 @@ main() {
     return 0
   fi
   preflight
+  log_info "Preflight complete"
   require_root_for_mutation
   acquire_lock
   state_init
@@ -3284,22 +3465,15 @@ main() {
   confirm_review
   require_root_for_mutation
   log_info "Phase APPLY"
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    local id
-    for id in "${MOD_ORDER[@]}"; do
-      [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]] || continue
-      CURRENT_MODULE="${id}"
-      MOD_STATUS["${id}"]="RUN"
-      module_invoke "${id}" apply
-      MOD_STATUS["${id}"]="OK"
-    done
-    CURRENT_MODULE=""
-  else
-    dispatch_modules apply
+  dispatch_modules apply
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
     log_info "Phase VERIFY"
     dispatch_modules verify
   fi
   report_phase
+  if ((FAIL_COUNT > 0)); then
+    return 1
+  fi
 }
 
 if ! bootstrap_script_is_sourced; then

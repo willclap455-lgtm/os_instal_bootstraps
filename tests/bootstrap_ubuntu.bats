@@ -347,8 +347,39 @@ PY
   [[ "${output}" == *"plex"* ]]
   [[ "${output}" == *"awscli"* ]]
   [[ "${output}" == *"origin"* ]]
-  [[ "${output}" != *"apache"* ]]
-  [[ "${output}" != *"caddy"* ]]
+  [[ "${output}" == *"nagioscore"* ]]
+  [[ "${output}" == *"nagiosxi"* ]]
+  [[ "${output}" != *$'\napache '* ]]
+  [[ "${output}" != *$'\ncaddy '* ]]
+}
+
+@test "module failure is summarized and later modules still run" {
+  cat >"${BOOTSTRAP_DROPIN_DIR}/failer.sh" <<'EOF'
+probe_failer() { MOD_STATUS[failer]="PROBE"; }
+plan_failer() { plan_add "failer: planned failure"; }
+apply_failer() { log_error "failer: intentional apply failure"; return 1; }
+verify_failer() { return 0; }
+register_module "failer" "Failer" "intentional failure" 0 probe_failer plan_failer apply_failer verify_failer
+EOF
+  chmod 0644 "${BOOTSTRAP_DROPIN_DIR}/failer.sh"
+  run bash "${SCRIPT}" --dry-run --no-tui --select failer,ops --theme mono
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"failer: planned failure"* ]]
+  [[ "${output}" == *"ops:"* ]]
+  [[ "${output}" == *"Module failer failed during apply; continuing"* ]]
+  [[ "${output}" == *"Failures ("* ]]
+  [[ "${output}" == *"Rollback note:"* ]]
+  [[ "${output}" == *"--rollback"* ]]
+}
+
+@test "nagios dry-run plans core and xi" {
+  run bash "${SCRIPT}" --dry-run --no-tui --select nagioscore --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"nagioscore: install current nagios4"* ]]
+  run bash "${SCRIPT}" --dry-run --no-tui --select nagiosxi --theme mono
+  [[ "${output}" == *"nagiosxi: download"* ]]
+  [[ "${output}" == *"Rollback note:"* ]]
+  [[ "${output}" == *"--rollback"* ]]
 }
 
 @test "--list-php-ext prints current candidates" {
