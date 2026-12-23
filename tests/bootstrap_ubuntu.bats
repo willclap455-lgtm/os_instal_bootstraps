@@ -445,6 +445,27 @@ EOF
   [ "${DROPIN_DIR}" = "${ROOT}/modules" ]
 }
 
+@test "writing a vendor sources file forces the next apt update" {
+  load_script
+  APT_UPDATED=1
+  DRY_RUN=1
+  repo_ensure_deb822 "jellyfin" "https://repo.jellyfin.org/ubuntu" "noble" "main" \
+    "https://repo.jellyfin.org/jellyfin_team.gpg.key" "amd64"
+  [ "${APT_UPDATED}" -eq 0 ]
+}
+
+@test "repo custom modules plan jellyfin and plex drop-ins" {
+  cp "${ROOT}/modules/jellyfin.sh" "${BOOTSTRAP_DROPIN_DIR}/jellyfin.sh"
+  cp "${ROOT}/modules/plex.sh" "${BOOTSTRAP_DROPIN_DIR}/plex.sh"
+  chmod 0644 "${BOOTSTRAP_DROPIN_DIR}/jellyfin.sh" "${BOOTSTRAP_DROPIN_DIR}/plex.sh"
+  run bash "${SCRIPT}" --dry-run --no-tui --select Jellyfin,Plex --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"jellyfin-local: install jellyfin"* ]]
+  [[ "${output}" == *"plex-local: install plexmediaserver"* ]]
+  [[ "${output}" == *"Jellyfin selected=1 status=OK"* ]]
+  [[ "${output}" == *"Plex     selected=1 status=OK"* ]]
+}
+
 @test "drop-in directory can register an extra module" {
   cat >"${BOOTSTRAP_DROPIN_DIR}/hello.sh" <<'EOF'
 probe_hello() { MOD_STATUS[hello]="PROBE"; }
