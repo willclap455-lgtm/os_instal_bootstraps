@@ -33,6 +33,7 @@ THEME="amber"
 PROFILE=""
 ROLLBACK_TS=""
 ASSUME_YES=0
+ASSUME_REPLACE_DB=0
 SELECT_CSV=""
 EXPORT_PROFILE_PATH=""
 IMPORT_PROFILE_PATH=""
@@ -1939,6 +1940,98 @@ verify_nginx() {
   systemctl is-active --quiet nginx
 }
 
+# --- mysql / mariadb replacement ---
+
+pkg_is_installed() {
+  local status
+  status="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)"
+  [[ "${status}" == "install ok installed" ]]
+}
+
+mysql_server_installed() {
+  pkg_is_installed mysql-server \
+    || pkg_is_installed mysql-server-8.0 \
+    || pkg_is_installed mysql-server-8.4 \
+    || pkg_is_installed mysql-server-core \
+    || pkg_is_installed mysql-server-core-8.0
+}
+
+mariadb_server_installed() {
+  pkg_is_installed mariadb-server || pkg_is_installed mariadb-server-core
+}
+
+module_selected() {
+  local id="$1"
+  [[ "${MOD_SELECTED[${id}]:-0}" -eq 1 ]]
+}
+
+db_replacement_warning() {
+  local want_mysql=0
+  local want_mariadb=0
+  DB_REPLACE_REASON=""
+  if module_selected mysql; then
+    want_mysql=1
+  fi
+  if module_selected mariadb || module_selected nextcloud; then
+    want_mariadb=1
+  fi
+  if [[ "${want_mysql}" -eq 1 && "${want_mariadb}" -eq 1 ]]; then
+    DB_REPLACE_REASON="MySQL and MariaDB are both selected. On Ubuntu 24.04 and 26.04 those packages replace each other, and the later install wins."
+    return 0
+  fi
+  if [[ "${want_mysql}" -eq 1 ]] && mariadb_server_installed; then
+    DB_REPLACE_REASON="MariaDB is installed. Selecting MySQL removes the MariaDB server packages and switches mysql.service / mysqld.service to MySQL."
+    return 0
+  fi
+  if [[ "${want_mariadb}" -eq 1 ]] && mysql_server_installed; then
+    DB_REPLACE_REASON="MySQL is installed. Selecting MariaDB or Nextcloud removes the MySQL server packages and switches mysql.service / mysqld.service to MariaDB."
+    return 0
+  fi
+  return 1
+}
+
+db_replace_color() {
+  DB_REPLACE_RED=""
+  DB_REPLACE_RESET=""
+  if [[ -z "${NO_COLOR:-}" && "${THEME}" != "mono" && ( "${HAS_COLOR}" -eq 1 || -t 1 ) ]]; then
+    DB_REPLACE_RED=$'\033[1;31m'
+    DB_REPLACE_RESET=$'\033[0m'
+  fi
+}
+
+print_db_replacement_warning() {
+  db_replace_color
+  printf '\n%sWARNING: %s%s\n' "${DB_REPLACE_RED}" "${DB_REPLACE_REASON}" "${DB_REPLACE_RESET}"
+  printf '%sThis replacement can take the current database offline. Back up data before continuing.%s\n' "${DB_REPLACE_RED}" "${DB_REPLACE_RESET}"
+}
+
+confirm_db_replacement() {
+  if ! db_replacement_warning; then
+    return 0
+  fi
+  print_db_replacement_warning
+  log_warn "${DB_REPLACE_REASON}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: replacement warning only; no packages will be changed"
+    return 0
+  fi
+  if [[ "${ASSUME_REPLACE_DB}" -eq 1 ]]; then
+    log_warn "Database replacement confirmed with --replace-db"
+    return 0
+  fi
+  if is_tty; then
+    local ans=""
+    db_replace_color
+    printf '%sType REPLACE to remove the other database server and continue: %s' "${DB_REPLACE_RED}" "${DB_REPLACE_RESET}"
+    read -r ans || true
+    if [[ "${ans}" == "REPLACE" ]]; then
+      return 0
+    fi
+    die "Aborted: database replacement was not confirmed"
+  fi
+  die "Database replacement requires confirmation: re-run with --replace-db, or type REPLACE on a TTY"
+}
+
 # --- mysql ---
 
 mysql_buffer_pool_mb() {
@@ -3192,6 +3285,7 @@ Selection:
   --profile <name>           workstation | dev-workstation | edge-proxy | db-node | homelab | directory | mail-node | media-node
   --theme <name>             amber | cyan | green | mono
   --yes                      Confirm apply without a prompt (required with --no-tui)
+  --replace-db               Confirm MySQL/MariaDB replacement in non-interactive mode
 
 Safety:
   --dry-run                  Print planned actions; no system mutations
@@ -3287,6 +3381,9 @@ parse_cli() {
         ;;
       --yes)
         ASSUME_YES=1
+        ;;
+      --replace-db)
+        ASSUME_REPLACE_DB=1
         ;;
       -h | --help)
         SHOW_HELP=1
@@ -3400,6 +3497,7 @@ check_updates_report() {
 
 confirm_review() {
   print_plan
+  confirm_db_replacement
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log_info "DRY-RUN: skipping confirmation"
     return 0
