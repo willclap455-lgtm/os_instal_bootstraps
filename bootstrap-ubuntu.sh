@@ -781,6 +781,25 @@ tui_read_key() {
   printf '%s' "${key}"
 }
 
+resolve_module_id() {
+  local want="$1"
+  local id
+  for id in "${MOD_ORDER[@]}"; do
+    if [[ "${id}" == "${want}" ]]; then
+      printf '%s' "${id}"
+      return 0
+    fi
+  done
+  local want_lc="${want,,}"
+  for id in "${MOD_ORDER[@]}"; do
+    if [[ "${id,,}" == "${want_lc}" ]]; then
+      printf '%s' "${id}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 mod_index_of() {
   local want="$1"
   local i=0
@@ -834,9 +853,9 @@ mod_cycle_repo() {
 }
 
 mod_select_ids() {
-  local id
-  for id in "$@"; do
-    if [[ -n "${MOD_TITLE[${id}]:-}" ]]; then
+  local want id
+  for want in "$@"; do
+    if id="$(resolve_module_id "${want}")"; then
       MOD_SELECTED["${id}"]=1
     fi
   done
@@ -863,7 +882,7 @@ apply_preset() {
       mod_select_ids base cli postfix dovecot rspamd opendkim ops
       ;;
     media)
-      mod_select_ids base cli ffmpeg audio sox imagemagick mpd icecast jellyfin plex ops
+      mod_select_ids base cli ffmpeg audio sox imagemagick mpd icecast Jellyfin Plex ops
       ;;
     *)
       PRESET_NAME=""
@@ -926,22 +945,16 @@ apply_named_profile() {
 apply_select_csv() {
   local csv="$1"
   local -a parts=()
-  local part id found
+  local part id
   mod_select_none
   IFS=',' read -r -a parts <<<"${csv}"
   for part in "${parts[@]}"; do
     part="${part#"${part%%[![:space:]]*}"}"
     part="${part%"${part##*[![:space:]]}"}"
     [[ -z "${part}" ]] && continue
-    found=0
-    for id in "${MOD_ORDER[@]}"; do
-      if [[ "${id}" == "${part}" ]]; then
-        MOD_SELECTED["${id}"]=1
-        found=1
-        break
-      fi
-    done
-    if [[ "${found}" -eq 0 ]]; then
+    if id="$(resolve_module_id "${part}")"; then
+      MOD_SELECTED["${id}"]=1
+    else
       die "Unknown module in --select: ${part}"
     fi
   done
@@ -1265,7 +1278,7 @@ import_profile() {
   if [[ ! -f "${path}" ]]; then
     die "Profile not found: ${path}"
   fi
-  local line key val
+  local line key val resolved
   while IFS= read -r line || [[ -n "${line}" ]]; do
     [[ -z "${line}" || "${line}" == \#* ]] && continue
     key="${line%%=*}"
@@ -1294,6 +1307,9 @@ import_profile() {
         ;;
       REPO_MODE_*)
         local mid="${key#REPO_MODE_}"
+        if resolved="$(resolve_module_id "${mid}")"; then
+          mid="${resolved}"
+        fi
         MOD_REPO_MODE["${mid}"]="${val}"
         ;;
     esac
@@ -2312,6 +2328,7 @@ vendor_media_repo() {
   local components="$4"
   local key="$5"
   local pkg="$6"
+  local source_name="${id,,}"
   local mode="${MOD_REPO_MODE[${id}]:-AUTO}"
   local rc=0
   local candidate=""
@@ -2321,7 +2338,8 @@ vendor_media_repo() {
     return 0
   fi
 
-  repo_ensure_deb822 "${id}" "${uris}" "${suites}" "${components}" "${key}" "${OS_ARCH}" || rc=$?
+  repo_ensure_deb822 "${source_name}" "${uris}" "${suites}" "${components}" "${key}" "${OS_ARCH}" || rc=$?
+  MOD_REPO_EFFECTIVE["${id}"]="${MOD_REPO_EFFECTIVE[${source_name}]:-AUTO}"
   if [[ "${rc}" -eq 0 ]]; then
     return 0
   fi
@@ -2368,16 +2386,16 @@ probe_vendor_media() {
 }
 
 probe_jellyfin() {
-  probe_vendor_media "jellyfin" "https://repo.jellyfin.org/ubuntu" "${OS_CODENAME}" "jellyfin" "8096"
+  probe_vendor_media "Jellyfin" "https://repo.jellyfin.org/ubuntu" "${OS_CODENAME}" "jellyfin" "8096"
 }
 
 plan_jellyfin() {
-  plan_add "jellyfin: repo mode ${MOD_REPO_MODE[jellyfin]:-AUTO} effective ${MOD_REPO_EFFECTIVE[jellyfin]:-AUTO}"
-  plan_add "jellyfin: install jellyfin from the vendor deb822 repo and enable jellyfin.service"
+  plan_add "Jellyfin: repo mode ${MOD_REPO_MODE[Jellyfin]:-AUTO} effective ${MOD_REPO_EFFECTIVE[Jellyfin]:-AUTO}"
+  plan_add "Jellyfin: install jellyfin from the vendor deb822 repo and enable jellyfin.service"
 }
 
 apply_jellyfin() {
-  vendor_media_repo "jellyfin" "https://repo.jellyfin.org/ubuntu" "${OS_CODENAME}" "main" \
+  vendor_media_repo "Jellyfin" "https://repo.jellyfin.org/ubuntu" "${OS_CODENAME}" "main" \
     "https://repo.jellyfin.org/jellyfin_team.gpg.key" "jellyfin"
   repo_apt_update
   pkg_install jellyfin || return 1
@@ -2397,16 +2415,16 @@ verify_jellyfin() {
 }
 
 probe_plex() {
-  probe_vendor_media "plex" "https://repo.plex.tv/deb" "public" "plexmediaserver" "32400"
+  probe_vendor_media "Plex" "https://repo.plex.tv/deb" "public" "plexmediaserver" "32400"
 }
 
 plan_plex() {
-  plan_add "plex: repo mode ${MOD_REPO_MODE[plex]:-AUTO} effective ${MOD_REPO_EFFECTIVE[plex]:-AUTO}"
-  plan_add "plex: install plexmediaserver from the vendor deb822 repo and enable plexmediaserver.service"
+  plan_add "Plex: repo mode ${MOD_REPO_MODE[Plex]:-AUTO} effective ${MOD_REPO_EFFECTIVE[Plex]:-AUTO}"
+  plan_add "Plex: install plexmediaserver from the vendor deb822 repo and enable plexmediaserver.service"
 }
 
 apply_plex() {
-  vendor_media_repo "plex" "https://repo.plex.tv/deb" "public" "main" \
+  vendor_media_repo "Plex" "https://repo.plex.tv/deb" "public" "main" \
     "https://downloads.plex.tv/plex-keys/PlexSign.v2.key" "plexmediaserver"
   repo_apt_update
   if [[ "${DRY_RUN}" -eq 0 ]]; then
@@ -3055,9 +3073,9 @@ init_builtin_modules() {
   register_pkg_module "icecast" "Icecast" "streaming media server" 0 "media" "icecast2" "icecast2"
   register_pkg_module "vlc" "VLC" "media player" 0 "media" "vlc" ""
   register_pkg_module "obs" "OBS Studio" "recording and streaming" 0 "media" "obs-studio" ""
-  register_module "jellyfin" "Jellyfin" "vendor deb822 media server on port 8096" 0 \
+  register_module "Jellyfin" "Jellyfin" "vendor deb822 media server on port 8096" 0 \
     probe_jellyfin plan_jellyfin apply_jellyfin verify_jellyfin "media"
-  register_module "plex" "Plex" "vendor deb822 media server on port 32400" 0 \
+  register_module "Plex" "Plex" "vendor deb822 media server on port 32400" 0 \
     probe_plex plan_plex apply_plex verify_plex "media"
 
   register_pkg_module "cockpit" "Cockpit" "web admin console" 0 "monitor" "cockpit" "cockpit"
@@ -3365,8 +3383,8 @@ check_updates_report() {
           ;;
         awscli) pkgs=(curl unzip) ;;
         origin) pkgs=(curl) ;;
-        jellyfin) pkgs=(jellyfin) ;;
-        plex) pkgs=(plexmediaserver) ;;
+        Jellyfin|jellyfin) pkgs=(jellyfin) ;;
+        Plex|plex) pkgs=(plexmediaserver) ;;
         nagioscore) pkgs=(nagios4 nagios4-cgi monitoring-plugins) ;;
         nagiosxi) pkgs=(curl tar) ;;
         docker) pkgs=(docker-ce docker.io) ;;

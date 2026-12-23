@@ -343,8 +343,8 @@ PY
   [[ "${output}" == *"ffmpeg"* ]]
   [[ "${output}" == *"wireguard"* ]]
   [[ "${output}" == *"nginx"* ]]
-  [[ "${output}" == *"jellyfin"* ]]
-  [[ "${output}" == *"plex"* ]]
+  [[ "${output}" == *"Jellyfin"* ]]
+  [[ "${output}" == *"Plex"* ]]
   [[ "${output}" == *"awscli"* ]]
   [[ "${output}" == *"origin"* ]]
   [[ "${output}" == *"nagioscore"* ]]
@@ -422,8 +422,8 @@ EOF
 @test "jellyfin and plex dry-run plan vendor repos" {
   run bash "${SCRIPT}" --dry-run --no-tui --select jellyfin,plex --theme mono
   [ "${status}" -eq 0 ]
-  [[ "${output}" == *"jellyfin: repo mode"* ]]
-  [[ "${output}" == *"plex: repo mode"* ]]
+  [[ "${output}" == *"Jellyfin: repo mode"* ]]
+  [[ "${output}" == *"Plex: repo mode"* ]]
   [[ "${output}" == *"DRY-RUN: install keyring"* ]]
   [[ "${output}" == *"jellyfin.sources"* || "${output}" == *"jellyfin"* ]]
   [[ "${output}" == *"Dry-run complete"* ]]
@@ -460,10 +460,26 @@ EOF
   chmod 0644 "${BOOTSTRAP_DROPIN_DIR}/jellyfin.sh" "${BOOTSTRAP_DROPIN_DIR}/plex.sh"
   run bash "${SCRIPT}" --dry-run --no-tui --select Jellyfin,Plex --theme mono
   [ "${status}" -eq 0 ]
-  [[ "${output}" == *"jellyfin-local: install jellyfin"* ]]
-  [[ "${output}" == *"plex-local: install plexmediaserver"* ]]
+  [[ "${output}" == *"Jellyfin: install jellyfin"* ]]
+  [[ "${output}" == *"Plex: install plexmediaserver"* ]]
   [[ "${output}" == *"Jellyfin selected=1 status=OK"* ]]
   [[ "${output}" == *"Plex     selected=1 status=OK"* ]]
+  [[ "${output}" != *"jellyfin-local"* ]]
+  [[ "${output}" != *"plex-local"* ]]
+}
+
+@test "jellyfin and plex catalog ids are listed once" {
+  cp "${ROOT}/modules/jellyfin.sh" "${BOOTSTRAP_DROPIN_DIR}/jellyfin.sh"
+  cp "${ROOT}/modules/plex.sh" "${BOOTSTRAP_DROPIN_DIR}/plex.sh"
+  chmod 0644 "${BOOTSTRAP_DROPIN_DIR}/jellyfin.sh" "${BOOTSTRAP_DROPIN_DIR}/plex.sh"
+  run bash "${SCRIPT}" --list-modules
+  [ "${status}" -eq 0 ]
+  jellyfin_rows="$(printf '%s\n' "${output}" | grep -cE '^Jellyfin[[:space:]]')"
+  plex_rows="$(printf '%s\n' "${output}" | grep -cE '^Plex[[:space:]]')"
+  [ "${jellyfin_rows}" -eq 1 ]
+  [ "${plex_rows}" -eq 1 ]
+  [[ "${output}" != *$'\njellyfin '* ]]
+  [[ "${output}" != *$'\nplex '* ]]
 }
 
 @test "drop-in directory can register an extra module" {

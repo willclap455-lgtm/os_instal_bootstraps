@@ -1,11 +1,11 @@
-# Copy to plex-local.sh to enable this drop-in.
-# Shows a custom module that reuses the built-in vendor-repo helpers.
+# Drop-in example: reuse the built-in Plex helpers.
+# Registering the same id replaces the built-in catalog row.
 
 probe_plex_local() {
-  probe_vendor_media "plex" "https://repo.plex.tv/deb" "public" "plexmediaserver" "32400"
+  probe_vendor_media "Plex" "https://repo.plex.tv/deb" "public" "plexmediaserver" "32400"
 }
 plan_plex_local() {
-  plan_add "plex-local: install plexmediaserver from repo.plex.tv"
+  plan_add "Plex: install plexmediaserver from repo.plex.tv"
 }
 apply_plex_local() {
   apply_plex

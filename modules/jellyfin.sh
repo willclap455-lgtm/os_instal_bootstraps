@@ -1,11 +1,11 @@
-# Copy to jellyfin-local.sh to enable this drop-in.
-# Shows a custom module that reuses the built-in vendor-repo helpers.
+# Drop-in example: reuse the built-in Jellyfin helpers.
+# Registering the same id replaces the built-in catalog row.
 
 probe_jellyfin_local() {
-  probe_vendor_media "jellyfin" "https://repo.jellyfin.org/ubuntu" "${OS_CODENAME}" "jellyfin" "8096"
+  probe_vendor_media "Jellyfin" "https://repo.jellyfin.org/ubuntu" "${OS_CODENAME}" "jellyfin" "8096"
 }
 plan_jellyfin_local() {
-  plan_add "jellyfin-local: install jellyfin from repo.jellyfin.org"
+  plan_add "Jellyfin: install jellyfin from repo.jellyfin.org"
 }
 apply_jellyfin_local() {
   apply_jellyfin
