@@ -6,7 +6,7 @@
 
 ## === SECTION 00: CONFIG & GLOBALS ===
 
-BOOTSTRAP_VERSION="1.1.0"
+BOOTSTRAP_VERSION="1.2.0"
 BOOTSTRAP_NAME="bootstrap-ubuntu"
 
 # Production paths (override with BOOTSTRAP_* for tests and staged runs).
@@ -44,9 +44,12 @@ TUI_CURSOR=0
 TUI_OFFSET=0
 TUI_LOG_LINES=()
 LIST_MODULES=0
+LIST_PHP_EXT=0
 LOCK_FD_OPEN=0
 PRESET_NAME=""
 INTERRUPT_MARKED=0
+PHP_EXT_CSV=""
+PHP_EXT_EXPLICIT=0
 
 # Resolved environment
 OS_ID=""
@@ -93,6 +96,22 @@ declare -gA MOD_CAT=()
 declare -gA MOD_KIND=()
 declare -gA MOD_PKGS=()
 declare -gA MOD_SVCS=()
+
+# PHP extension catalog. Package names are resolved at runtime from apt.
+declare -ga PHP_EXT_ORDER=(
+  mysql xml curl gd mbstring zip intl bcmath gmp apcu imagick redis
+  ldap pgsql sqlite3 soap imap bz2 opcache xdebug yaml memcached
+  mongodb ssh2 tidy uuid
+)
+declare -gA PHP_EXT_SELECTED=()
+declare -gA PHP_EXT_DEFAULT=()
+PHP_EXT_DEFAULT[mysql]=1
+PHP_EXT_DEFAULT[xml]=1
+PHP_EXT_DEFAULT[curl]=1
+PHP_EXT_DEFAULT[gd]=1
+PHP_EXT_DEFAULT[mbstring]=1
+PHP_EXT_DEFAULT[zip]=1
+PHP_EXT_DEFAULT[intl]=1
 
 # Plan / review buffers
 declare -ga PLAN_LINES=()
@@ -163,6 +182,7 @@ bootstrap_init_runtime() {
   umask 022
   resolve_paths
   STATE_FILE="${STATE_DIR}/state.json"
+  php_ext_init_defaults
 }
 
 ## === SECTION 10: GUARDRAILS & PREFLIGHT ===
@@ -703,7 +723,7 @@ tui_draw_log() {
     printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
   done
   printf '%s%s%s%s%s\n' "${accent}" "${BOX_BL}" "$(tui_hline "${inner}")" "${BOX_BR}" "${reset}"
-  printf '%s %s/%s  up/down j/k  pgup/pgdn  space toggle  m repo  p preset  a all  n none  d preview  enter confirm  q quit%s\n' \
+  printf '%s %s/%s  up/down j/k  pgup/pgdn  space toggle  m repo  e php-ext  p preset  a all  n none  d preview  enter confirm  q quit%s\n' \
     "${dim}" "$((TUI_CURSOR + 1))" "${#MOD_ORDER[@]}" "${reset}"
 }
 
@@ -810,7 +830,7 @@ apply_preset() {
   mod_select_none
   case "${name}" in
     dev)
-      mod_select_ids base cli python node golang rust docker ops
+      mod_select_ids base cli python node golang rust docker awscli origin ops
       ;;
     edge)
       mod_select_ids base cli nginx certbot haproxy ops
@@ -965,6 +985,13 @@ tui_select_loop() {
       m | M)
         mod_cycle_repo "${id}"
         TUI_LOG_LINES+=("repo ${id} -> ${MOD_REPO_MODE[${id}]}")
+        ;;
+      e | E)
+        if [[ "${id}" == "php" ]]; then
+          tui_php_ext_loop
+        else
+          TUI_LOG_LINES+=("php extensions: move to the php row, then press e")
+        fi
         ;;
       p | P)
         mod_cycle_preset
@@ -1206,6 +1233,7 @@ export_profile() {
     printf 'PROFILE=%s\n' "${PROFILE}"
     printf 'THEME=%s\n' "${THEME}"
     printf 'SELECT=%s\n' "${selected}"
+    printf 'PHP_EXT=%s\n' "$(php_ext_selected_csv)"
     printf 'PRESET=%s\n' "${PRESET_NAME}"
     for id in "${MOD_ORDER[@]}"; do
       printf 'REPO_MODE_%s=%s\n' "${id}" "${MOD_REPO_MODE[${id}]:-AUTO}"
@@ -1236,6 +1264,11 @@ import_profile() {
       SELECT)
         if [[ -n "${val}" ]]; then
           apply_select_csv "${val}"
+        fi
+        ;;
+      PHP_EXT)
+        if [[ -n "${val}" ]]; then
+          apply_php_ext_csv "${val}"
         fi
         ;;
       PRESET)
@@ -1500,12 +1533,12 @@ split_words() {
 
 probe_pkg_module() {
   local id="$1"
-  local pkg
+  local pkg info
   MOD_STATUS["${id}"]="PROBE"
   while IFS= read -r pkg; do
     [[ -z "${pkg}" ]] && continue
-    repo_policy_info "${pkg}" >/dev/null || true
-    break
+    info="$(repo_policy_info "${pkg}")"
+    log_info "${id} ${pkg}: ${info}"
   done < <(split_words "${MOD_PKGS[${id}]:-}")
 }
 
@@ -1702,25 +1735,22 @@ plan_python() {
 apply_python() {
   pkg_install build-essential python3-venv python3-dev pkg-config git curl ca-certificates
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log_info "DRY-RUN: install uv for ${TARGET_USER} via official installer into ${TARGET_HOME}"
-    log_info "DRY-RUN: clone pyenv into ${TARGET_HOME}/.pyenv"
+    log_info "DRY-RUN: install or update uv for ${TARGET_USER} via official installer into ${TARGET_HOME}"
+    log_info "DRY-RUN: clone or fast-forward pyenv in ${TARGET_HOME}/.pyenv"
     return 0
   fi
-  if [[ ! -x "${TARGET_HOME}/.local/bin/uv" ]]; then
-    local installer
-    installer="$(mktemp "${TMPDIR:-/tmp}/uv-install.XXXXXX")"
-    curl -fsSL "https://astral.sh/uv/install.sh" -o "${installer}"
-    chmod 0755 "${installer}"
-    chown "${TARGET_USER}:${TARGET_GROUP}" "${installer}" || true
-    run_as_target env UV_INSTALL_DIR="${TARGET_HOME}/.local/bin" sh "${installer}"
-    rm -f "${installer}"
-  else
-    log_info "uv already present for ${TARGET_USER}"
-  fi
+  local installer
+  installer="$(mktemp "${TMPDIR:-/tmp}/uv-install.XXXXXX")"
+  curl -fsSL "https://astral.sh/uv/install.sh" -o "${installer}"
+  chmod 0755 "${installer}"
+  chown "${TARGET_USER}:${TARGET_GROUP}" "${installer}" || true
+  run_as_target env UV_INSTALL_DIR="${TARGET_HOME}/.local/bin" sh "${installer}"
+  rm -f "${installer}"
   if [[ ! -d "${TARGET_HOME}/.pyenv" ]]; then
     run_as_target git clone --depth 1 https://github.com/pyenv/pyenv.git "${TARGET_HOME}/.pyenv"
   else
-    log_info "pyenv already present at ${TARGET_HOME}/.pyenv"
+    run_as_target git -C "${TARGET_HOME}/.pyenv" pull --ff-only || \
+      log_warn "pyenv update skipped; existing checkout kept"
   fi
   local bashrc="${TARGET_HOME}/.bashrc"
   if [[ -f "${bashrc}" ]] && ! grep -q 'bootstrap-ubuntu pyenv' "${bashrc}"; then
@@ -2326,6 +2356,403 @@ verify_plex() {
   systemctl is-active --quiet plexmediaserver
 }
 
+# --- php extensions / aws cli / origin cli ---
+
+php_ext_init_defaults() {
+  local ext
+  if [[ "${PHP_EXT_EXPLICIT}" -eq 1 ]]; then
+    return 0
+  fi
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    PHP_EXT_SELECTED["${ext}"]="${PHP_EXT_DEFAULT[${ext}]:-0}"
+  done
+}
+
+php_pkg_candidate() {
+  local pkg="$1"
+  local cand
+  cand="$(apt-cache policy "${pkg}" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+  [[ -z "${cand}" ]] && cand="(none)"
+  printf '%s' "${cand}"
+}
+
+detect_php_series() {
+  local cand
+  cand="$(php_pkg_candidate "php-cli")"
+  if [[ "${cand}" =~ ([0-9]+\.[0-9]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  if have_cmd php; then
+    php -r 'echo PHP_MAJOR_VERSION,".",PHP_MINOR_VERSION;'
+    return 0
+  fi
+  printf '%s' ""
+}
+
+php_ext_resolve_pkg() {
+  local ext="$1"
+  local series cand
+  cand="$(php_pkg_candidate "php-${ext}")"
+  if [[ "${cand}" != "(none)" ]]; then
+    printf '%s' "php-${ext}"
+    return 0
+  fi
+  series="$(detect_php_series)"
+  if [[ -n "${series}" ]]; then
+    cand="$(php_pkg_candidate "php${series}-${ext}")"
+    if [[ "${cand}" != "(none)" ]]; then
+      printf '%s' "php${series}-${ext}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+php_ext_selected_csv() {
+  local ext selected=""
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    if [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]]; then
+      if [[ -n "${selected}" ]]; then
+        selected+=","
+      fi
+      selected+="${ext}"
+    fi
+  done
+  printf '%s' "${selected}"
+}
+
+php_ext_selected_pkgs() {
+  local ext pkg
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]] || continue
+    if pkg="$(php_ext_resolve_pkg "${ext}")"; then
+      printf '%s\n' "${pkg}"
+    else
+      log_warn "PHP extension ${ext} has no apt candidate on this release"
+    fi
+  done
+}
+
+apply_php_ext_csv() {
+  local csv="$1"
+  local -a parts=()
+  local part ext found
+  PHP_EXT_EXPLICIT=1
+  PHP_EXT_CSV="${csv}"
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    PHP_EXT_SELECTED["${ext}"]=0
+  done
+  IFS=',' read -r -a parts <<<"${csv}"
+  for part in "${parts[@]}"; do
+    part="${part#"${part%%[![:space:]]*}"}"
+    part="${part%"${part##*[![:space:]]}"}"
+    [[ -z "${part}" ]] && continue
+    found=0
+    for ext in "${PHP_EXT_ORDER[@]}"; do
+      if [[ "${ext}" == "${part}" ]]; then
+        PHP_EXT_SELECTED["${ext}"]=1
+        found=1
+        break
+      fi
+    done
+    if [[ "${found}" -eq 0 ]]; then
+      die "Unknown PHP extension '${part}' (see --list-php-ext)"
+    fi
+  done
+  MOD_SELECTED[php]=1
+}
+
+list_php_ext() {
+  local ext pkg cand def
+  printf '%-12s %-18s %-8s %s\n' "EXT" "PACKAGE" "DEFAULT" "CANDIDATE"
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    pkg="$(php_ext_resolve_pkg "${ext}" || printf '%s' "php-${ext}")"
+    cand="$(php_pkg_candidate "${pkg}")"
+    def=0
+    if [[ "${PHP_EXT_DEFAULT[${ext}]:-0}" -eq 1 ]]; then
+      def=1
+    fi
+    printf '%-12s %-18s %-8s %s\n' "${ext}" "${pkg}" "${def}" "${cand}"
+  done
+}
+
+tui_php_ext_loop() {
+  local key ext idx=0 offset=0 mark line
+  local rows width inner accent dim reset ok
+  local visible last drawn blank i i
+  tui_redraw
+  while true; do
+    width=$((TERM_COLS - 1))
+    ((width < 60)) && width=60
+    inner=$((width - 2))
+    accent="$(tui_color accent)"
+    dim="$(tui_color dim)"
+    reset="$(tui_color reset)"
+    ok="$(tui_color ok)"
+    if have_cmd tput; then
+      tput cup 0 0 2>/dev/null || printf '\033[H'
+    else
+      printf '\033[H'
+    fi
+    tui_draw_header
+    rows="$(tui_module_rows)"
+    visible=$((rows - 1))
+    if ((visible < 4)); then
+      visible=4
+    fi
+    if ((idx < offset)); then
+      offset="${idx}"
+    fi
+    if ((idx >= offset + visible)); then
+      offset=$((idx - visible + 1))
+    fi
+    printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
+    tui_pad " PHP extensions  space toggle  enter save  q cancel" "${inner}"
+    printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
+    drawn=0
+    last=$((offset + visible))
+    if ((last > ${#PHP_EXT_ORDER[@]})); then
+      last=${#PHP_EXT_ORDER[@]}
+    fi
+    for ((drawn = 0, i = offset; i < last; i++, drawn++)); do
+      ext="${PHP_EXT_ORDER[${i}]}"
+      mark='[ ]'
+      if [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]]; then
+        mark='[X]'
+      fi
+      line="$(printf ' %s %-12s %s' "${mark}" "${ext}" "$(php_ext_resolve_pkg "${ext}" || printf 'unavailable')")"
+      printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
+      if [[ "${i}" -eq "${idx}" ]]; then
+        printf '%s' "$(tui_color rev)"
+        tui_pad "${line}" "${inner}"
+        printf '%s' "${reset}"
+      else
+        if [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]]; then
+          printf '%s' "${ok}"
+        else
+          printf '%s' "${dim}"
+        fi
+        tui_pad "${line}" "${inner}"
+        printf '%s' "${reset}"
+      fi
+      printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
+    done
+    for ((blank = drawn + 1; blank < rows; blank++)); do
+      printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
+      tui_pad "" "${inner}"
+      printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
+    done
+    tui_draw_log
+    key="$(tui_read_key)"
+    case "${key}" in
+      $'\x1b[A' | k | K)
+        if ((idx > 0)); then
+          idx=$((idx - 1))
+        fi
+        ;;
+      $'\x1b[B' | j | J)
+        if ((idx < ${#PHP_EXT_ORDER[@]} - 1)); then
+          idx=$((idx + 1))
+        fi
+        ;;
+      ' ')
+        ext="${PHP_EXT_ORDER[${idx}]}"
+        if [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]]; then
+          PHP_EXT_SELECTED["${ext}"]=0
+        else
+          PHP_EXT_SELECTED["${ext}"]=1
+        fi
+        PHP_EXT_EXPLICIT=1
+        ;;
+      '' | $'\n' | $'\r')
+        MOD_SELECTED[php]=1
+        TUI_LOG_LINES+=("php extensions: $(php_ext_selected_csv)")
+        return 0
+        ;;
+      q | Q | $'\x1b')
+        return 0
+        ;;
+    esac
+  done
+}
+
+probe_php() {
+  local pkg info
+  MOD_STATUS[php]="PROBE"
+  info="$(repo_policy_info "php-cli")"
+  log_info "php php-cli: ${info}"
+  info="$(repo_policy_info "php-fpm")"
+  log_info "php php-fpm: ${info}"
+  while IFS= read -r pkg; do
+    [[ -z "${pkg}" ]] && continue
+    info="$(repo_policy_info "${pkg}")"
+    log_info "php ${pkg}: ${info}"
+  done < <(php_ext_selected_pkgs)
+}
+
+plan_php() {
+  local pkgs
+  pkgs="$(php_ext_selected_pkgs | tr '\n' ' ')"
+  plan_add "php: install php-cli php-fpm ${pkgs}"
+  plan_add "php: extensions $(php_ext_selected_csv)"
+}
+
+apply_php() {
+  local -a pkgs=(php-cli php-fpm)
+  local pkg
+  while IFS= read -r pkg; do
+    [[ -z "${pkg}" ]] && continue
+    pkgs+=("${pkg}")
+  done < <(php_ext_selected_pkgs)
+  pkg_install "${pkgs[@]}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: php -m after installing selected extensions"
+    return 0
+  fi
+}
+
+verify_php() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify php"
+    return 0
+  fi
+  have_cmd php
+  php -v >/dev/null
+}
+
+aws_cli_arch() {
+  case "$(uname -m)" in
+    x86_64 | amd64) printf '%s' "x86_64" ;;
+    aarch64 | arm64) printf '%s' "aarch64" ;;
+    *) die "AWS CLI v2 does not support architecture $(uname -m)" ;;
+  esac
+}
+
+probe_awscli() {
+  local arch url
+  MOD_STATUS[awscli]="PROBE"
+  arch="$(aws_cli_arch)"
+  url="https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip"
+  if repo_probe_url "${url}" "${PROBE_TIMEOUT}"; then
+    log_info "awscli latest installer is reachable at ${url}"
+  else
+    log_warn "awscli latest installer probe failed for ${url}"
+  fi
+  if have_cmd aws; then
+    log_info "awscli installed: $(aws --version 2>&1 | head -n1)"
+  fi
+}
+
+plan_awscli() {
+  plan_add "awscli: download the current AWS CLI v2 zip for $(aws_cli_arch) and install or update /usr/local/aws-cli"
+}
+
+apply_awscli() {
+  local arch url tmp
+  pkg_install curl unzip ca-certificates
+  arch="$(aws_cli_arch)"
+  url="https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: download latest AWS CLI v2 from ${url}"
+    log_info "DRY-RUN: install or update AWS CLI v2 under /usr/local"
+    return 0
+  fi
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/awscliv2.XXXXXX")"
+  curl -fsSL "${url}" -o "${tmp}/awscliv2.zip"
+  unzip -q "${tmp}/awscliv2.zip" -d "${tmp}"
+  if have_cmd aws; then
+    "${tmp}/aws/install" --update
+  else
+    "${tmp}/aws/install"
+  fi
+  rm -rf "${tmp}"
+}
+
+verify_awscli() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify awscli"
+    return 0
+  fi
+  have_cmd aws
+  aws --version >/dev/null
+}
+
+ensure_target_local_bin() {
+  local bashrc="${TARGET_HOME}/.bashrc"
+  if [[ -f "${bashrc}" ]] && ! grep -q 'bootstrap-ubuntu local bin' "${bashrc}"; then
+    backup_file "${bashrc}"
+    {
+      cat "${bashrc}"
+      printf '\n# bootstrap-ubuntu local bin\n'
+      # Literal PATH snippet written into the target user's bashrc.
+      # shellcheck disable=SC2016
+      printf 'export PATH="%s"\n' '$HOME/.local/bin:$PATH'
+    } | write_file_atomic "${bashrc}" "0644"
+    chown "${TARGET_USER}:${TARGET_GROUP}" "${bashrc}" || true
+  fi
+}
+
+probe_origin() {
+  MOD_STATUS[origin]="PROBE"
+  if repo_probe_url "https://downloads.cursor.com/origin/install.sh" "${PROBE_TIMEOUT}"; then
+    log_info "origin latest installer is reachable"
+  else
+    log_warn "origin installer probe failed"
+  fi
+  if [[ -x "${TARGET_HOME}/.local/bin/origin" ]]; then
+    log_info "origin installed: $("${TARGET_HOME}/.local/bin/origin" --version 2>/dev/null || true)"
+  fi
+}
+
+plan_origin() {
+  plan_add "origin: install or update the Origin CLI for ${TARGET_USER} from the current latest channel"
+}
+
+apply_origin() {
+  pkg_install curl ca-certificates
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: install Origin CLI for ${TARGET_USER} via https://downloads.cursor.com/origin/install.sh channel latest"
+    return 0
+  fi
+  local installer
+  installer="$(mktemp "${TMPDIR:-/tmp}/origin-install.XXXXXX")"
+  curl -fsSL "https://downloads.cursor.com/origin/install.sh" -o "${installer}"
+  chmod 0755 "${installer}"
+  chown "${TARGET_USER}:${TARGET_GROUP}" "${installer}" || true
+  if [[ -x "${TARGET_HOME}/.local/bin/origin" ]]; then
+    run_as_target "${TARGET_HOME}/.local/bin/origin" update || \
+      run_as_target env ORIGIN_INSTALL_CHANNEL=latest sh "${installer}"
+  else
+    run_as_target env ORIGIN_INSTALL_CHANNEL=latest sh "${installer}"
+  fi
+  rm -f "${installer}"
+  ensure_target_local_bin
+}
+
+verify_origin() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify origin"
+    return 0
+  fi
+  [[ -x "${TARGET_HOME}/.local/bin/origin" ]]
+  "${TARGET_HOME}/.local/bin/origin" --version >/dev/null
+}
+
+ensure_runtime_indexes() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: candidate versions come from the current apt indexes"
+    return 0
+  fi
+  log_info "Refreshing apt indexes so candidate versions are current"
+  repo_apt_update
+}
+
+report_runtime_candidates() {
+  log_info "Runtime candidate versions for selected modules"
+  check_updates_report
+}
+
 init_builtin_modules() {
   MOD_ORDER=()
 
@@ -2336,6 +2763,10 @@ init_builtin_modules() {
   register_pkg_module "sshd" "OpenSSH server" "openssh-server" 0 "core" "openssh-server" "ssh"
   register_pkg_module "chrony" "Time sync" "chrony NTP" 0 "core" "chrony" "chrony"
   register_pkg_module "sysstat" "Sysstat" "sar iostat pidstat" 0 "core" "sysstat" "sysstat"
+  register_module "awscli" "AWS CLI" "current AWS CLI v2 from awscli.amazonaws.com" 0 \
+    probe_awscli plan_awscli apply_awscli verify_awscli "core"
+  register_module "origin" "Origin CLI" "Grok Origin git forge CLI, latest channel" 0 \
+    probe_origin plan_origin apply_origin verify_origin "core"
 
   register_pkg_module "audit" "Auditd" "Linux audit framework" 0 "hardening" "auditd audispd-plugins" "auditd"
   register_pkg_module "apparmor" "AppArmor utils" "apparmor profiles and tools" 0 "hardening" "apparmor-utils apparmor-profiles" "apparmor"
@@ -2350,8 +2781,8 @@ init_builtin_modules() {
   register_pkg_module "rust" "Rust" "rustc cargo" 0 "languages" "rustc cargo" ""
   register_pkg_module "java" "Java JDK" "default-jdk" 0 "languages" "default-jdk" ""
   register_pkg_module "ruby" "Ruby" "ruby ruby-dev" 0 "languages" "ruby ruby-dev" ""
-  register_pkg_module "php" "PHP" "php-cli php-fpm common modules" 0 "languages" \
-    "php-cli php-fpm php-mysql php-xml php-curl php-gd php-mbstring php-zip php-intl" ""
+  register_module "php" "PHP" "php-cli php-fpm plus selectable extensions" 0 \
+    probe_php plan_php apply_php verify_php "languages"
   register_pkg_module "perl" "Perl" "perl" 0 "languages" "perl" ""
 
   register_module "nginx" "Nginx" "deb822 vendor repo with distro fallback" 0 \
@@ -2521,6 +2952,8 @@ Selection:
   --no-tui                   Disable TUI (CI/SSH without TTY)
   --select <m1,m2,...>       Comma-separated module ids (see --list-modules)
   --list-modules             Print the built-in and drop-in catalog
+  --list-php-ext             Print PHP extensions and current apt candidates
+  --php-ext <e1,e2,...>      PHP extensions to install with the php module
   --profile <name>           workstation | dev-workstation | edge-proxy | db-node | homelab | directory | mail-node | media-node
   --theme <name>             amber | cyan | green | mono
   --yes                      Confirm apply without a prompt (required with --no-tui)
@@ -2539,8 +2972,8 @@ Paths:
   -h, --help                 Show this help
 
 TUI keys: Up/Down j/k, PgUp/PgDn, Space toggle, m repo AUTO/DISTRO/VENDOR,
-          p preset dev/edge/db/directory/mail/media, a all, n none, d preview,
-          Enter confirm, q quit
+          e PHP extensions, p preset dev/edge/db/directory/mail/media,
+          a all, n none, d preview, Enter confirm, q quit
 EOF
 }
 
@@ -2560,6 +2993,14 @@ parse_cli() {
         ;;
       --list-modules)
         LIST_MODULES=1
+        ;;
+      --list-php-ext)
+        LIST_PHP_EXT=1
+        ;;
+      --php-ext)
+        shift
+        [[ $# -gt 0 ]] || die "--php-ext requires a value"
+        PHP_EXT_CSV="$1"
         ;;
       --profile)
         shift
@@ -2698,6 +3139,15 @@ check_updates_report() {
         postgres) pkgs=(postgresql postgresql-contrib) ;;
         samba) pkgs=(samba smbclient cifs-utils) ;;
         nextcloud) pkgs=(nginx php-fpm mariadb-server redis-server) ;;
+        php)
+          pkgs=(php-cli php-fpm)
+          while IFS= read -r pkg; do
+            [[ -z "${pkg}" ]] && continue
+            pkgs+=("${pkg}")
+          done < <(php_ext_selected_pkgs)
+          ;;
+        awscli) pkgs=(curl unzip) ;;
+        origin) pkgs=(curl) ;;
         jellyfin) pkgs=(jellyfin) ;;
         plex) pkgs=(plexmediaserver) ;;
         docker) pkgs=(docker-ce docker.io) ;;
@@ -2743,13 +3193,16 @@ select_phase() {
   if [[ -n "${SELECT_CSV}" ]]; then
     apply_select_csv "${SELECT_CSV}"
   fi
+  if [[ -n "${PHP_EXT_CSV}" ]]; then
+    apply_php_ext_csv "${PHP_EXT_CSV}"
+  fi
   if want_tui; then
     if ! is_tty; then
       die "--tui requires a TTY"
     fi
     tui_select_loop
   else
-    if [[ -z "${SELECT_CSV}" && -z "${PROFILE}" && -z "${IMPORT_PROFILE_PATH}" ]]; then
+    if [[ -z "${SELECT_CSV}" && -z "${PROFILE}" && -z "${IMPORT_PROFILE_PATH}" && -z "${PHP_EXT_CSV}" ]]; then
       die "Non-interactive mode requires --select or --profile (or --import-profile)"
     fi
   fi
@@ -2792,6 +3245,10 @@ main() {
     list_modules
     return 0
   fi
+  if [[ "${LIST_PHP_EXT}" -eq 1 ]]; then
+    list_php_ext
+    return 0
+  fi
   if [[ -n "${ROLLBACK_TS}" ]]; then
     resolve_target_user
     require_root_for_mutation
@@ -2816,9 +3273,11 @@ main() {
     fi
   fi
   log_info "Phase PROBE"
+  ensure_runtime_indexes
   dispatch_modules probe
+  report_runtime_candidates
   if [[ "${CHECK_UPDATES}" -eq 1 ]]; then
-    check_updates_report
+    log_info "Phase CHECK-UPDATES already included in the runtime candidate report"
   fi
   log_info "Phase REVIEW"
   build_plan

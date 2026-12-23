@@ -18,6 +18,8 @@ sudo ./bootstrap-ubuntu.sh --dry-run --no-tui --select base,cli,python,ops
 | --- | --- |
 | `--tui` / `--no-tui` | Force or disable the checklist UI |
 | `--list-modules` | Print module ids, categories, and defaults |
+| `--list-php-ext` | Print PHP extensions and the current apt candidate for each |
+| `--php-ext e1,e2` | PHP extensions installed with the `php` module |
 | `--select m1,m2` | Comma-separated module ids |
 | `--profile NAME` | `workstation`, `dev-workstation`, `edge-proxy`, `db-node`, `homelab`, `directory`, `mail-node`, `media-node` |
 | `--theme NAME` | `amber`, `cyan`, `green`, `mono` |
@@ -31,15 +33,19 @@ sudo ./bootstrap-ubuntu.sh --dry-run --no-tui --select base,cli,python,ops
 
 Non-interactive runs (`--no-tui` or no TTY) require `--select`, `--profile`, or `--import-profile`. Apply without a TTY also requires `--yes`. `--dry-run` never needs `--yes`.
 
-TUI keys: `Up`/`Down` or `j`/`k`, `PgUp`/`PgDn`, `Space` toggle, `m` cycle repo mode (`AUTO`/`DISTRO`/`VENDOR`), `p` cycle preset (`dev`/`edge`/`db`/`directory`/`mail`/`media`), `a` all, `n` none, `d` preview, `Enter` confirm, `q` quit.
+TUI keys: `Up`/`Down` or `j`/`k`, `PgUp`/`PgDn`, `Space` toggle, `m` cycle repo mode (`AUTO`/`DISTRO`/`VENDOR`), `e` choose PHP extensions on the `php` row, `p` cycle preset (`dev`/`edge`/`db`/`directory`/`mail`/`media`), `a` all, `n` none, `d` preview, `Enter` confirm, `q` quit.
 
 Default-on modules are the safe baseline: `base`, `cli`, `python`, and `ops`. Everything else is in the catalog and starts unchecked.
+
+Each run refreshes apt indexes on apply, then installs the current candidate for every selected package. Vendor tools resolve the current release at runtime: Nextcloud `latest.zip`, the uv installer, AWS CLI v2 from `awscli.amazonaws.com`, and the Origin CLI `latest` channel. `--dry-run` reports candidates from the existing apt indexes and does not refresh them.
+
+PHP defaults to `mysql,xml,curl,gd,mbstring,zip,intl`. Override with `--php-ext` or, in the TUI, move to `php` and press `e`.
 
 ### Catalog categories
 
 - **hardening** — UFW, fail2ban, unattended-upgrades, auditd, AppArmor, AIDE, Lynis, rkhunter
-- **core** — CLI tools, OpenSSH server, chrony, sysstat
-- **languages** — Python (`uv`/`pyenv` in the target home, never `sudo pip`), Node, Go, Rust, Java, Ruby, PHP, Perl
+- **core** — CLI tools, OpenSSH server, chrony, sysstat, AWS CLI v2, Origin CLI
+- **languages** — Python (`uv`/`pyenv` in the target home, never `sudo pip`), Node, Go, Rust, Java, Ruby, PHP with selectable extensions, Perl
 - **web** — Nginx, HAProxy, Certbot, Varnish
 - **databases** — MySQL, PostgreSQL, MariaDB, SQLite, Redis, Memcached
 - **directory** — OpenLDAP, Samba, Kerberos, SSSD/realmd/adcli, Winbind

@@ -18,6 +18,16 @@ setup() {
     "${BOOTSTRAP_DROPIN_DIR}" "${BOOTSTRAP_APT_KEYRING_DIR}" "${BOOTSTRAP_APT_SOURCES_DIR}"
 }
 
+teardown() {
+  if [ -n "${BATS_TEST_TMPDIR:-}" ] && [ -d "${BATS_TEST_TMPDIR}" ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+      rm -rf "${BATS_TEST_TMPDIR}/backups" "${BATS_TEST_TMPDIR}/state" "${BATS_TEST_TMPDIR}/logs" || true
+    elif sudo -n true 2>/dev/null; then
+      sudo -n rm -rf "${BATS_TEST_TMPDIR}/backups" "${BATS_TEST_TMPDIR}/state" "${BATS_TEST_TMPDIR}/logs" || true
+    fi
+  fi
+}
+
 load_script() {
   # shellcheck disable=SC1090
   . "${SCRIPT}"
@@ -335,8 +345,47 @@ PY
   [[ "${output}" == *"nginx"* ]]
   [[ "${output}" == *"jellyfin"* ]]
   [[ "${output}" == *"plex"* ]]
+  [[ "${output}" == *"awscli"* ]]
+  [[ "${output}" == *"origin"* ]]
   [[ "${output}" != *"apache"* ]]
   [[ "${output}" != *"caddy"* ]]
+}
+
+@test "--list-php-ext prints current candidates" {
+  run bash "${SCRIPT}" --list-php-ext
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"mysql"* ]]
+  [[ "${output}" == *"redis"* ]]
+  [[ "${output}" == *"CANDIDATE"* ]]
+}
+
+@test "unknown php extension is rejected" {
+  run bash "${SCRIPT}" --dry-run --no-tui --select php --php-ext not-a-real-ext
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"Unknown PHP extension"* ]]
+}
+
+@test "php dry-run installs selected extensions and reports candidates" {
+  run bash "${SCRIPT}" --dry-run --no-tui --select php --php-ext mysql,redis --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"php: extensions mysql,redis"* ]]
+  [[ "${output}" == *"php-mysql"* || "${output}" == *"php8."* ]]
+  [[ "${output}" == *"Runtime candidate versions"* ]]
+  [[ "${output}" == *"Dry-run complete"* ]]
+}
+
+@test "awscli and origin dry-run fetch current installers" {
+  run bash "${SCRIPT}" --dry-run --no-tui --select awscli,origin --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"awscli: download the current AWS CLI v2"* ]]
+  [[ "${output}" == *"origin: install or update the Origin CLI"* ]]
+  [[ "${output}" == *"awscli.amazonaws.com"* ]]
+  [[ "${output}" == *"downloads.cursor.com/origin/install.sh"* ]]
+}
+
+@test "script does not pin package versions" {
+  run grep -E 'apt-get install .*=[0-9]|php-cli=[0-9]|nginx=[0-9]' "${SCRIPT}"
+  [ "${status}" -ne 0 ]
 }
 
 @test "jellyfin and plex dry-run plan vendor repos" {
