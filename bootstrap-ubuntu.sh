@@ -100,6 +100,12 @@ declare -gA MOD_KIND=()
 declare -gA MOD_PKGS=()
 declare -gA MOD_SVCS=()
 
+# Runtime Python version offers: newest stable minor, then the previous two.
+declare -ga PY_VER_ORDER=()
+declare -gA PY_VER_LATEST=()
+declare -gA PY_VER_INSTALLED=()
+PY_VERSIONS_READY=0
+
 # PHP extension catalog. Package names are resolved at runtime from apt.
 declare -ga PHP_EXT_ORDER=(
   mysql xml curl gd mbstring zip intl bcmath gmp apcu imagick redis
@@ -1730,6 +1736,7 @@ module_invoke() {
     verify) fn="${MOD_VERIFY[${id}]}" ;;
     *) die "Unknown dispatch phase ${phase}" ;;
   esac
+  CURRENT_MODULE="${id}"
   "${fn}"
 }
 
@@ -1800,10 +1807,359 @@ verify_base() {
 
 # --- python ---
 
+python_version_from_bin() {
+  local bin="$1"
+  local out=""
+  [[ -n "${bin}" && -x "${bin}" ]] || return 1
+  out="$("${bin}" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null || true)"
+  [[ "${out}" =~ ^3\.[0-9]+\.[0-9]+$ ]] || return 1
+  printf '%s' "${out}"
+}
+
+python_system_bin() {
+  if [[ -x /usr/bin/python3 ]]; then
+    printf '%s' /usr/bin/python3
+    return 0
+  fi
+  if have_cmd python3; then
+    command -v python3
+    return 0
+  fi
+  if have_cmd python; then
+    command -v python
+    return 0
+  fi
+  return 1
+}
+
+python_system_version() {
+  local bin=""
+  bin="$(python_system_bin || true)"
+  [[ -n "${bin}" ]] || return 1
+  python_version_from_bin "${bin}"
+}
+
+python_minor_of() {
+  local full="$1"
+  if [[ "${full}" =~ ^(3\.[0-9]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+python_version_bin() {
+  local minor="$1"
+  local cand=""
+  local sys=""
+  if [[ -x "/usr/bin/python${minor}" ]]; then
+    printf '%s' "/usr/bin/python${minor}"
+    return 0
+  fi
+  if have_cmd "python${minor}"; then
+    command -v "python${minor}"
+    return 0
+  fi
+  if [[ -n "${TARGET_HOME}" && -x "${TARGET_HOME}/.local/bin/python${minor}" ]]; then
+    printf '%s' "${TARGET_HOME}/.local/bin/python${minor}"
+    return 0
+  fi
+  if [[ -n "${TARGET_HOME}" && -d "${TARGET_HOME}/.pyenv/versions" ]]; then
+    for cand in "${TARGET_HOME}/.pyenv/versions/${minor}."*/bin/python; do
+      [[ -x "${cand}" ]] || continue
+      printf '%s' "${cand}"
+      return 0
+    done
+  fi
+  sys="$(python_system_version || true)"
+  if [[ -n "${sys}" && "$(python_minor_of "${sys}")" == "${minor}" ]]; then
+    python_system_bin
+    return 0
+  fi
+  return 1
+}
+
+python_refresh_installed_versions() {
+  local minor=""
+  local bin=""
+  local ver=""
+  PY_VER_INSTALLED=()
+  for minor in "${PY_VER_ORDER[@]}"; do
+    bin="$(python_version_bin "${minor}" || true)"
+    if [[ -n "${bin}" ]]; then
+      ver="$(python_version_from_bin "${bin}" || true)"
+      if [[ -n "${ver}" ]]; then
+        PY_VER_INSTALLED["${minor}"]="${ver}"
+      fi
+    fi
+  done
+}
+
+python_apt_has_pkg() {
+  local pkg="$1"
+  local cand=""
+  cand="$(apt-cache policy "${pkg}" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+  [[ -n "${cand}" && "${cand}" != "(none)" ]]
+}
+
+python_discover_releases() {
+  local html=""
+  local token=""
+  local minor=""
+  local patch=""
+  local -a found=()
+  local item=""
+  PY_VER_ORDER=()
+  PY_VER_LATEST=()
+  if have_cmd curl; then
+    html="$(curl -fsSL --max-time 20 https://www.python.org/downloads/ 2>/dev/null || true)"
+  fi
+  if [[ -n "${html}" ]]; then
+    while IFS= read -r token; do
+      [[ -z "${token}" ]] && continue
+      minor="${token#python}"
+      if [[ "${html}" == *"development versions of Python ${minor}"* ]]; then
+        continue
+      fi
+      if [[ "${html}" == *"${minor}</span>"*"pre-release"* ]]; then
+        continue
+      fi
+      for item in "${found[@]}"; do
+        [[ "${item}" == "${minor}" ]] && continue 2
+      done
+      found+=("${minor}")
+    done < <(printf '%s\n' "${html}" | grep -oE 'downloads/latest/python3\.[0-9]+' | sed 's#.*/##')
+  fi
+  for minor in "${found[@]}"; do
+    PY_VER_ORDER+=("${minor}")
+    patch="$(printf '%s\n' "${html}" | grep -oE "Python ${minor}\.[0-9]+" | head -n 1 | awk '{print $2}' || true)"
+    if [[ -n "${patch}" ]]; then
+      PY_VER_LATEST["${minor}"]="${patch}"
+    else
+      PY_VER_LATEST["${minor}"]="${minor}"
+    fi
+    if ((${#PY_VER_ORDER[@]} == 3)); then
+      break
+    fi
+  done
+  if ((${#PY_VER_ORDER[@]} == 0)); then
+    log_warn "Could not read current Python releases from python.org"
+  fi
+}
+
+python_add_installed_minors() {
+  local sys=""
+  local minor=""
+  local bin=""
+  sys="$(python_system_version || true)"
+  if [[ -n "${sys}" ]]; then
+    minor="$(python_minor_of "${sys}")"
+    python_ensure_minor_listed "${minor}" "${sys}"
+  fi
+  for bin in /usr/bin/python3.[0-9] /usr/bin/python3.[0-9][0-9]; do
+    [[ -x "${bin}" ]] || continue
+    minor="${bin##*/python}"
+    python_ensure_minor_listed "${minor}" "$(python_version_from_bin "${bin}" || true)"
+  done
+}
+
+python_ensure_minor_listed() {
+  local minor="$1"
+  local ver="${2:-}"
+  local item=""
+  [[ "${minor}" =~ ^3\.[0-9]+$ ]] || return 0
+  for item in "${PY_VER_ORDER[@]}"; do
+    if [[ "${item}" == "${minor}" ]]; then
+      if [[ -n "${ver}" && -z "${PY_VER_LATEST[${minor}]:-}" ]]; then
+        PY_VER_LATEST["${minor}"]="${ver}"
+      fi
+      return 0
+    fi
+  done
+  PY_VER_ORDER+=("${minor}")
+  if [[ -n "${ver}" ]]; then
+    PY_VER_LATEST["${minor}"]="${ver}"
+  else
+    PY_VER_LATEST["${minor}"]="${minor}"
+  fi
+}
+
+python_version_desc() {
+  local minor="$1"
+  local installed="${PY_VER_INSTALLED[${minor}]:-}"
+  local latest="${PY_VER_LATEST[${minor}]:-${minor}}"
+  if [[ -n "${installed}" ]]; then
+    printf 'installed Python %s' "${installed}"
+  else
+    printf 'available Python %s' "${latest}"
+  fi
+}
+
+probe_python_version() {
+  local id="${CURRENT_MODULE}"
+  local minor="${id#python}"
+  MOD_STATUS["${id}"]="PROBE"
+  log_info "${id}: $(python_version_desc "${minor}")"
+  if python_apt_has_pkg "python${minor}"; then
+    repo_policy_info "python${minor}" >/dev/null || true
+  else
+    log_info "${id}: distro package python${minor} is unavailable; install will use uv"
+  fi
+}
+
+plan_python_version() {
+  local id="${CURRENT_MODULE}"
+  local minor="${id#python}"
+  local latest="${PY_VER_LATEST[${minor}]:-${minor}}"
+  if python_apt_has_pkg "python${minor}"; then
+    plan_add "${id}: install distro python${minor} ${latest}"
+  else
+    plan_add "${id}: install Python ${latest} with uv for ${TARGET_USER}"
+  fi
+  if [[ -n "${PY_VER_INSTALLED[${minor}]:-}" ]]; then
+    plan_add "${id}: already installed Python ${PY_VER_INSTALLED[${minor}]}"
+  fi
+}
+
+python_ensure_uv() {
+  local uv_bin=""
+  if [[ -x "${TARGET_HOME}/.local/bin/uv" ]]; then
+    printf '%s' "${TARGET_HOME}/.local/bin/uv"
+    return 0
+  fi
+  if have_cmd uv; then
+    command -v uv
+    return 0
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: install uv for ${TARGET_USER} before Python version install"
+    printf '%s' "${TARGET_HOME}/.local/bin/uv"
+    return 0
+  fi
+  local installer
+  installer="$(mktemp "${TMPDIR:-/tmp}/uv-install.XXXXXX")"
+  curl -fsSL "https://astral.sh/uv/install.sh" -o "${installer}"
+  chmod 0755 "${installer}"
+  chown "${TARGET_USER}:${TARGET_GROUP}" "${installer}" || true
+  run_as_target env UV_INSTALL_DIR="${TARGET_HOME}/.local/bin" sh "${installer}"
+  rm -f "${installer}"
+  uv_bin="${TARGET_HOME}/.local/bin/uv"
+  [[ -x "${uv_bin}" ]]
+  printf '%s' "${uv_bin}"
+}
+
+apply_python_version() {
+  local id="${CURRENT_MODULE}"
+  local minor="${id#python}"
+  local latest="${PY_VER_LATEST[${minor}]:-${minor}}"
+  local sys=""
+  local uv_bin=""
+  local -a pkgs=()
+  if python_apt_has_pkg "python${minor}"; then
+    pkgs=("python${minor}")
+    if python_apt_has_pkg "python${minor}-venv"; then
+      pkgs+=("python${minor}-venv")
+    fi
+    if python_apt_has_pkg "python${minor}-dev"; then
+      pkgs+=("python${minor}-dev")
+    fi
+    sys="$(python_system_version || true)"
+    if [[ -n "${sys}" && "$(python_minor_of "${sys}")" == "${minor}" ]] && python_apt_has_pkg python-is-python3; then
+      pkgs+=(python-is-python3)
+    fi
+    pkg_install "${pkgs[@]}"
+  else
+    uv_bin="$(python_ensure_uv)"
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log_info "DRY-RUN: ${uv_bin} python install ${latest}"
+      return 0
+    fi
+    run_as_target "${uv_bin}" python install "${latest}"
+  fi
+}
+
+verify_python_version() {
+  local id="${CURRENT_MODULE}"
+  local minor="${id#python}"
+  local bin=""
+  local ver=""
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: skip verify ${id}"
+    return 0
+  fi
+  bin="$(python_version_bin "${minor}")"
+  ver="$(python_version_from_bin "${bin}")"
+  [[ "$(python_minor_of "${ver}")" == "${minor}" ]]
+}
+
+python_place_version_rows() {
+  local id=""
+  local -a rebuilt=()
+  local placed=0
+  for id in "${MOD_ORDER[@]}"; do
+    if [[ "${id}" == python3.* ]]; then
+      continue
+    fi
+    rebuilt+=("${id}")
+    if [[ "${id}" == "python" ]]; then
+      for ver in "${PY_VER_ORDER[@]}"; do
+        rebuilt+=("python${ver}")
+      done
+      placed=1
+    fi
+  done
+  if [[ "${placed}" -eq 1 ]]; then
+    MOD_ORDER=("${rebuilt[@]}")
+  fi
+}
+
+python_register_versions() {
+  local minor=""
+  local id=""
+  local sys=""
+  if [[ "${PY_VERSIONS_READY}" -eq 1 ]]; then
+    python_refresh_installed_versions
+    return 0
+  fi
+  python_discover_releases
+  python_add_installed_minors
+  python_refresh_installed_versions
+  for minor in "${PY_VER_ORDER[@]}"; do
+    id="python${minor}"
+    register_module "${id}" "Python ${minor}" "$(python_version_desc "${minor}")" 0 \
+      probe_python_version plan_python_version apply_python_version verify_python_version "languages"
+  done
+  python_place_version_rows
+  sys="$(python_system_version || true)"
+  if [[ -n "${sys}" ]]; then
+    MOD_DESC[python]="toolchain; system Python ${sys}"
+    if ! have_cmd python; then
+      MOD_DESC[python]="toolchain; system Python ${sys}; python command missing"
+    fi
+  else
+    MOD_DESC[python]="toolchain; system Python not installed"
+  fi
+  PY_VERSIONS_READY=1
+  local offered=""
+  for minor in "${PY_VER_ORDER[@]}"; do
+    if [[ -n "${offered}" ]]; then
+      offered+=","
+    fi
+    offered+="${minor}"
+  done
+  log_info "Python versions offered: ${offered}"
+}
+
 probe_python() {
+  local sys=""
   MOD_STATUS[python]="PROBE"
   repo_policy_info "python3-venv" >/dev/null || true
   repo_policy_info "python3-dev" >/dev/null || true
+  if sys="$(python_system_version || true)" && [[ -n "${sys}" ]]; then
+    log_info "python: system interpreter ${sys}"
+  else
+    log_warn "python: no system python or python3 interpreter found"
+  fi
 }
 
 plan_python() {
@@ -1994,13 +2350,17 @@ module_is_installed() {
     "${detector}"
     return $?
   fi
+  if [[ "${id}" == python3.* ]]; then
+    [[ -n "${PY_VER_INSTALLED[${id#python}]:-}" ]]
+    return $?
+  fi
   case "${id}" in
     base)
       pkg_is_installed ufw && pkg_is_installed fail2ban
       return $?
       ;;
     python)
-      pkg_is_installed python3-venv
+      pkg_is_installed python3-venv && { [[ -x "${TARGET_HOME}/.local/bin/uv" ]] || [[ -d "${TARGET_HOME}/.pyenv" ]]; }
       return $?
       ;;
     awscli)
@@ -2072,7 +2432,13 @@ module_is_installed() {
 
 scan_installed_modules() {
   local id
+  local minor=""
   load_installed_pkg_cache
+  python_register_versions
+  python_refresh_installed_versions
+  for minor in "${PY_VER_ORDER[@]}"; do
+    MOD_DESC["python${minor}"]="$(python_version_desc "${minor}")"
+  done
   mod_select_none
   for id in "${MOD_ORDER[@]}"; do
     if module_is_installed "${id}"; then
@@ -3624,6 +3990,7 @@ check_updates_report() {
       case "${id}" in
         base) pkgs=(ca-certificates curl gnupg jq unzip ufw fail2ban unattended-upgrades) ;;
         python) pkgs=(build-essential python3-venv python3-dev pkg-config) ;;
+        python3.*) pkgs=("python${id#python}") ;;
         nginx) pkgs=(nginx) ;;
         mysql) pkgs=(mysql-server) ;;
         postgres) pkgs=(postgresql postgresql-contrib) ;;
@@ -3748,6 +4115,7 @@ main() {
   init_builtin_modules
   if [[ "${LIST_MODULES}" -eq 1 ]]; then
     load_dropins
+    python_register_versions
     list_modules
     return 0
   fi
@@ -3769,6 +4137,7 @@ main() {
   acquire_lock
   state_init
   load_dropins
+  python_register_versions
   if [[ -n "${EXPORT_PROFILE_PATH}" && -z "${SELECT_CSV}" && -z "${PROFILE}" && "${MODE_TUI}" == "no" ]]; then
     scan_installed_modules
   fi
