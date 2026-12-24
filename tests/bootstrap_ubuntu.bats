@@ -155,6 +155,26 @@ load_script() {
   [ "${MOD_DEFAULT[ops]}" -eq 0 ]
 }
 
+@test "python menu offers the newest three versions and checks the system interpreter" {
+  local sys minor
+  sys="$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')"
+  minor="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+  run bash "${SCRIPT}" --list-modules
+  [ "${status}" -eq 0 ]
+  version_rows="$(printf '%s\n' "${output}" | grep -cE '^python3\.[0-9]+[[:space:]]')"
+  [ "${version_rows}" -ge 3 ]
+  [[ "${output}" == *"python${minor}"* ]]
+  load_script
+  resolve_target_user
+  scan_installed_modules
+  [ "${MOD_SELECTED[python${minor}]}" -eq 1 ]
+  [[ "${MOD_DESC[python${minor}]}" == *"installed Python ${sys}"* ]]
+  run bash "${SCRIPT}" --dry-run --no-tui --select "python${minor}" --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"python${minor}:"* ]]
+  [[ "${output}" == *"installed Python ${sys}"* ]]
+}
+
 @test "select all and select none update every module" {
   load_script
   mod_select_none
@@ -367,6 +387,7 @@ PY
   [[ "${output}" == *"Plex"* ]]
   [[ "${output}" == *"awscli"* ]]
   [[ "${output}" == *"origin"* ]]
+  [[ "${output}" == *"python3."* ]]
   [[ "${output}" == *"nagioscore"* ]]
   [[ "${output}" == *"nagiosxi"* ]]
   [[ "${output}" != *$'\napache '* ]]

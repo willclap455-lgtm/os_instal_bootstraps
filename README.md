@@ -38,6 +38,8 @@ TUI keys: `Up`/`Down` or `j`/`k`, `PgUp`/`PgDn`, `Space` toggle, `m` cycle repo 
 
 The checklist starts with every box empty, then marks `[X]` on modules already installed on the host. Space toggles a row. Presets, `--select`, and `--profile` still replace that starting selection.
 
+Python is listed as the toolchain plus the newest three stable releases from python.org, newest first. A version already on the host is checked and shows the installed patch version, including the system `python3` even when the `python` command is absent.
+
 Each run refreshes apt indexes on apply, then installs the current candidate for every selected package. Vendor tools resolve the current release at runtime: Nextcloud `latest.zip`, the uv installer, AWS CLI v2 from `awscli.amazonaws.com`, and the Origin CLI `latest` channel. `--dry-run` reports candidates from the existing apt indexes and does not refresh them.
 
 PHP extensions start unchecked unless that extension package is already installed. Override with `--php-ext` or, in the TUI, move to `php` and press `e`.
