@@ -560,9 +560,22 @@ EOF
   [ "${status}" -eq 0 ]
   [[ "${output}" == *"php: extensions mysql,redis"* ]]
   [[ "${output}" == *"php: enable selected extensions for php-cli and php-fpm"* ]]
+  [[ "${output}" == *"packages.sury.org/php"* ]]
   [[ "${output}" == *"php-mysql"* || "${output}" == *"php8."* ]]
   [[ "${output}" == *"Runtime candidate versions"* ]]
   [[ "${output}" == *"Dry-run complete"* ]]
+}
+
+@test "php Sury repo falls back to distro packages when the suite probe fails" {
+  load_script
+  DRY_RUN=1
+  OS_CODENAME="noble"
+  OS_ARCH="amd64"
+  RUN_ID="phpsuryfallback"
+  MOD_REPO_MODE[php]="AUTO"
+  export BOOTSTRAP_FORCE_PROBE_FAIL=1
+  php_sury_repo
+  [ "${MOD_REPO_EFFECTIVE[php]}" = "DISTRO" ]
 }
 
 @test "selecting php without --php-ext leaves extensions empty" {

@@ -29,7 +29,7 @@ register_module "Jellyfin" "Jellyfin" "drop-in wrapper around the vendor repo he
   probe_jellyfin_local plan_jellyfin_local apply_jellyfin_local verify_jellyfin_local "media"
 ```
 
-AWS CLI and Origin CLI are vendor-installer examples: they download the current release at apply time, then install or update. PHP is a selectable-extension example: `--php-ext mysql,composer`, or select `php` in the TUI to open the extension and Composer submenu.
+AWS CLI and Origin CLI are vendor-installer examples: they download the current release at apply time, then install or update. PHP is installed from Ondřej Surý’s `packages.sury.org` repository and is a selectable-extension example: `--php-ext mysql,composer`, or select `php` in the TUI to open the extension and Composer submenu.
 
 Or register a package bundle:
 
