@@ -52,6 +52,13 @@ PRESET_NAME=""
 INTERRUPT_MARKED=0
 PHP_EXT_CSV=""
 PHP_EXT_EXPLICIT=0
+PHP_COMPOSER_SELECTED=0
+PHP_CATALOG_READY=0
+PHP_SERIES=""
+PHP_INSTALLED_VER=""
+PHP_AVAILABLE_VER=""
+declare -gA PHP_EXT_PKG=()
+declare -gA APT_CANDIDATE_CACHE=()
 FAIL_COUNT=0
 declare -ga FAIL_NOTES=()
 
@@ -2360,8 +2367,10 @@ prepare_empty_checklist() {
   done
   mod_select_none
   php_ext_init_defaults
+  php_ensure_catalog
   php_refresh_menu_desc
   log_info "Checklist starts empty; use --profile or Space to select modules"
+  log_info "Unchecked modules are left installed"
 }
 
 module_selected() {
@@ -2957,18 +2966,52 @@ php_ext_init_defaults() {
   for ext in "${PHP_EXT_ORDER[@]}"; do
     PHP_EXT_SELECTED["${ext}"]=0
   done
+  PHP_COMPOSER_SELECTED=0
+}
+
+apt_policy_cache_pkgs() {
+  local pkg="" line
+  [[ $# -gt 0 ]] || return 0
+  while IFS= read -r line; do
+    if [[ "${line}" =~ ^([^[:space:]]+):$ ]]; then
+      pkg="${BASH_REMATCH[1]}"
+    elif [[ -n "${pkg}" && "${line}" =~ ^[[:space:]]*Candidate:[[:space:]]*(.*)$ ]]; then
+      APT_CANDIDATE_CACHE["${pkg}"]="${BASH_REMATCH[1]}"
+    fi
+  done < <(apt-cache policy "$@" 2>/dev/null || true)
+  for pkg in "$@"; do
+    if [[ -z "${APT_CANDIDATE_CACHE[${pkg}]+x}" ]]; then
+      APT_CANDIDATE_CACHE["${pkg}"]="(none)"
+    fi
+  done
 }
 
 php_pkg_candidate() {
   local pkg="$1"
   local cand
-  cand="$(apt-cache policy "${pkg}" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+  if [[ -n "${APT_CANDIDATE_CACHE[${pkg}]+x}" ]]; then
+    cand="${APT_CANDIDATE_CACHE[${pkg}]}"
+  else
+    cand="$(apt-cache policy "${pkg}" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+    [[ -z "${cand}" ]] && cand="(none)"
+    APT_CANDIDATE_CACHE["${pkg}"]="${cand}"
+  fi
   [[ -z "${cand}" ]] && cand="(none)"
   printf '%s' "${cand}"
 }
 
+php_pkg_has_candidate() {
+  local cand
+  cand="$(php_pkg_candidate "$1")"
+  [[ -n "${cand}" && "${cand}" != "(none)" ]]
+}
+
 detect_php_series() {
   local cand
+  if [[ -n "${PHP_SERIES}" ]]; then
+    printf '%s' "${PHP_SERIES}"
+    return 0
+  fi
   cand="$(php_pkg_candidate "php-cli")"
   if [[ "${cand}" =~ ([0-9]+\.[0-9]+) ]]; then
     printf '%s' "${BASH_REMATCH[1]}"
@@ -2981,40 +3024,96 @@ detect_php_series() {
   printf '%s' ""
 }
 
-php_ext_resolve_pkg() {
-  local ext="$1"
-  local series cand
-  cand="$(php_pkg_candidate "php-${ext}")"
-  if [[ "${cand}" != "(none)" ]]; then
-    printf '%s' "php-${ext}"
+php_version_label() {
+  if [[ -n "${PHP_INSTALLED_VER}" ]]; then
+    printf 'installed PHP %s' "${PHP_INSTALLED_VER}"
+  elif [[ -n "${PHP_AVAILABLE_VER}" ]]; then
+    printf 'available PHP %s' "${PHP_AVAILABLE_VER}"
+  elif [[ -n "${PHP_SERIES}" ]]; then
+    printf 'available PHP %s' "${PHP_SERIES}"
+  else
+    printf 'PHP version unavailable'
+  fi
+}
+
+php_ensure_catalog() {
+  local ext pkg series cand ver
+  local -a pkgs=()
+  local -a missing=()
+  if [[ "${PHP_CATALOG_READY}" -eq 1 ]]; then
     return 0
   fi
+  pkgs=(php-cli php-fpm composer)
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    pkgs+=("php-${ext}")
+  done
+  apt_policy_cache_pkgs "${pkgs[@]}"
   series="$(detect_php_series)"
+  PHP_SERIES="${series}"
   if [[ -n "${series}" ]]; then
-    cand="$(php_pkg_candidate "php${series}-${ext}")"
-    if [[ "${cand}" != "(none)" ]]; then
-      printf '%s' "php${series}-${ext}"
-      return 0
+    missing=("php${series}-cli" "php${series}-fpm")
+    for ext in "${PHP_EXT_ORDER[@]}"; do
+      if ! php_pkg_has_candidate "php-${ext}"; then
+        missing+=("php${series}-${ext}")
+      fi
+    done
+    apt_policy_cache_pkgs "${missing[@]}"
+  fi
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    pkg=""
+    if php_pkg_has_candidate "php-${ext}"; then
+      pkg="php-${ext}"
+    elif [[ -n "${series}" ]] && php_pkg_has_candidate "php${series}-${ext}"; then
+      pkg="php${series}-${ext}"
     fi
+    PHP_EXT_PKG["${ext}"]="${pkg}"
+  done
+  if have_cmd php; then
+    PHP_INSTALLED_VER="$(php -r 'echo PHP_VERSION;' 2>/dev/null || true)"
+  fi
+  if [[ -n "${series}" ]]; then
+    cand="$(php_pkg_candidate "php${series}-cli")"
+    if [[ "${cand}" != "(none)" ]]; then
+      ver="${cand%%-*}"
+      PHP_AVAILABLE_VER="${ver}"
+    fi
+  fi
+  if [[ -n "${series}" && -n "${MOD_TITLE[php]+x}" ]]; then
+    MOD_TITLE[php]="PHP ${series}"
+  fi
+  PHP_CATALOG_READY=1
+}
+
+php_ext_resolve_pkg() {
+  local ext="$1"
+  php_ensure_catalog
+  if [[ -n "${PHP_EXT_PKG[${ext}]:-}" ]]; then
+    printf '%s' "${PHP_EXT_PKG[${ext}]}"
+    return 0
   fi
   return 1
 }
 
 php_refresh_menu_desc() {
-  local csv
+  local csv label
   if [[ -z "${MOD_TITLE[php]+x}" ]]; then
     return 0
   fi
+  php_ensure_catalog
+  label="$(php_version_label)"
   csv="$(php_ext_selected_csv)"
   if [[ -n "${csv}" ]]; then
-    MOD_DESC[php]="php-cli php-fpm; extensions ${csv}"
+    MOD_DESC[php]="${label}; ${csv}; space opens submenu"
   else
-    MOD_DESC[php]="space opens PHP extension submenu"
+    MOD_DESC[php]="${label}; space opens extension submenu"
   fi
 }
 
 php_ext_selected_csv() {
   local ext selected=""
+  if [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]; then
+    selected="composer"
+  fi
   for ext in "${PHP_EXT_ORDER[@]}"; do
     if [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]]; then
       if [[ -n "${selected}" ]]; then
@@ -3044,6 +3143,7 @@ apply_php_ext_csv() {
   local part ext found
   PHP_EXT_EXPLICIT=1
   PHP_EXT_CSV="${csv}"
+  PHP_COMPOSER_SELECTED=0
   for ext in "${PHP_EXT_ORDER[@]}"; do
     PHP_EXT_SELECTED["${ext}"]=0
   done
@@ -3052,6 +3152,10 @@ apply_php_ext_csv() {
     part="${part#"${part%%[![:space:]]*}"}"
     part="${part%"${part##*[![:space:]]}"}"
     [[ -z "${part}" ]] && continue
+    if [[ "${part}" == "composer" ]]; then
+      PHP_COMPOSER_SELECTED=1
+      continue
+    fi
     found=0
     for ext in "${PHP_EXT_ORDER[@]}"; do
       if [[ "${ext}" == "${part}" ]]; then
@@ -3070,7 +3174,10 @@ apply_php_ext_csv() {
 
 list_php_ext() {
   local ext pkg cand def
+  php_ensure_catalog
+  printf '%s\n' "$(php_version_label)"
   printf '%-12s %-18s %-8s %s\n' "EXT" "PACKAGE" "DEFAULT" "CANDIDATE"
+  printf '%-12s %-18s %-8s %s\n' "composer" "getcomposer.org" "0" "latest"
   for ext in "${PHP_EXT_ORDER[@]}"; do
     pkg="$(php_ext_resolve_pkg "${ext}" || printf '%s' "php-${ext}")"
     cand="$(php_pkg_candidate "${pkg}")"
@@ -3082,11 +3189,63 @@ list_php_ext() {
   done
 }
 
+php_menu_count() {
+  printf '%s' "$(( ${#PHP_EXT_ORDER[@]} + 1 ))"
+}
+
+php_menu_id_at() {
+  local idx="$1"
+  if [[ "${idx}" -eq 0 ]]; then
+    printf '%s' "composer"
+    return 0
+  fi
+  printf '%s' "${PHP_EXT_ORDER[$((idx - 1))]}"
+}
+
+php_menu_selected() {
+  local id="$1"
+  if [[ "${id}" == "composer" ]]; then
+    [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]
+    return $?
+  fi
+  [[ "${PHP_EXT_SELECTED[${id}]:-0}" -eq 1 ]]
+}
+
+php_menu_toggle() {
+  local id="$1"
+  if [[ "${id}" == "composer" ]]; then
+    if [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]; then
+      PHP_COMPOSER_SELECTED=0
+    else
+      PHP_COMPOSER_SELECTED=1
+    fi
+  elif [[ "${PHP_EXT_SELECTED[${id}]:-0}" -eq 1 ]]; then
+    PHP_EXT_SELECTED["${id}"]=0
+  else
+    PHP_EXT_SELECTED["${id}"]=1
+  fi
+  PHP_EXT_EXPLICIT=1
+}
+
+php_menu_detail() {
+  local id="$1"
+  if [[ "${id}" == "composer" ]]; then
+    printf '%s' "latest from getcomposer.org"
+    return 0
+  fi
+  if [[ -n "${PHP_EXT_PKG[${id}]:-}" ]]; then
+    printf '%s' "${PHP_EXT_PKG[${id}]}"
+  else
+    printf '%s' "unavailable"
+  fi
+}
+
 tui_php_ext_loop() {
-  local key ext idx=0 offset=0 mark line
+  local key ext idx=0 offset=0 mark line selected
   local rows width inner accent dim reset ok
-  local visible last drawn blank i i
-  tui_redraw
+  local visible last drawn blank i count
+  php_ensure_catalog
+  count="$(php_menu_count)"
   while true; do
     width=$((TERM_COLS - 1))
     ((width < 60)) && width=60
@@ -3113,27 +3272,29 @@ tui_php_ext_loop() {
       offset=$((idx - visible + 1))
     fi
     printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
-    tui_pad " PHP extensions  space toggle  enter save  q cancel" "${inner}"
+    tui_pad " $(php_version_label)  space toggle  enter save  q cancel" "${inner}"
     printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
     drawn=0
     last=$((offset + visible))
-    if ((last > ${#PHP_EXT_ORDER[@]})); then
-      last=${#PHP_EXT_ORDER[@]}
+    if ((last > count)); then
+      last="${count}"
     fi
     for ((drawn = 0, i = offset; i < last; i++, drawn++)); do
-      ext="${PHP_EXT_ORDER[${i}]}"
+      ext="$(php_menu_id_at "${i}")"
       mark='[ ]'
-      if [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]]; then
+      selected=0
+      if php_menu_selected "${ext}"; then
         mark='[X]'
+        selected=1
       fi
-      line="$(printf ' %s %-12s %s' "${mark}" "${ext}" "$(php_ext_resolve_pkg "${ext}" || printf 'unavailable')")"
+      line="$(printf ' %s %-12s %s' "${mark}" "${ext}" "$(php_menu_detail "${ext}")")"
       printf '%s%s%s' "${accent}" "${BOX_V}" "${reset}"
       if [[ "${i}" -eq "${idx}" ]]; then
         printf '%s' "$(tui_color rev)"
         tui_pad "${line}" "${inner}"
         printf '%s' "${reset}"
       else
-        if [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]]; then
+        if [[ "${selected}" -eq 1 ]]; then
           printf '%s' "${ok}"
         else
           printf '%s' "${dim}"
@@ -3157,18 +3318,13 @@ tui_php_ext_loop() {
         fi
         ;;
       $'\x1b[B' | j | J)
-        if ((idx < ${#PHP_EXT_ORDER[@]} - 1)); then
+        if ((idx < count - 1)); then
           idx=$((idx + 1))
         fi
         ;;
       ' ')
-        ext="${PHP_EXT_ORDER[${idx}]}"
-        if [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]]; then
-          PHP_EXT_SELECTED["${ext}"]=0
-        else
-          PHP_EXT_SELECTED["${ext}"]=1
-        fi
-        PHP_EXT_EXPLICIT=1
+        ext="$(php_menu_id_at "${idx}")"
+        php_menu_toggle "${ext}"
         ;;
       '' | $'\n' | $'\r')
         MOD_SELECTED[php]=1
@@ -3187,6 +3343,8 @@ tui_php_ext_loop() {
 probe_php() {
   local pkg info
   MOD_STATUS[php]="PROBE"
+  php_ensure_catalog
+  log_info "php $(php_version_label)"
   info="$(repo_policy_info "php-cli")"
   log_info "php php-cli: ${info}"
   info="$(repo_policy_info "php-fpm")"
@@ -3196,13 +3354,47 @@ probe_php() {
     info="$(repo_policy_info "${pkg}")"
     log_info "php ${pkg}: ${info}"
   done < <(php_ext_selected_pkgs)
+  if [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]; then
+    if have_cmd composer; then
+      log_info "php composer installed: $(composer --version 2>/dev/null | head -n1)"
+    else
+      log_info "php composer will be installed from getcomposer.org"
+    fi
+  fi
 }
 
 plan_php() {
   local pkgs
+  php_ensure_catalog
   pkgs="$(php_ext_selected_pkgs | tr '\n' ' ')"
+  plan_add "php: $(php_version_label)"
   plan_add "php: install php-cli php-fpm ${pkgs}"
   plan_add "php: extensions $(php_ext_selected_csv)"
+  if [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]; then
+    plan_add "php: install or update Composer from getcomposer.org"
+  fi
+}
+
+apply_php_composer() {
+  local tmp expected actual
+  pkg_install php-cli curl ca-certificates
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: download the current Composer installer from getcomposer.org and install /usr/local/bin/composer"
+    return 0
+  fi
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/composer.XXXXXX")"
+  curl -fsSL "https://getcomposer.org/installer" -o "${tmp}/composer-setup.php"
+  expected="$(curl -fsSL "https://composer.github.io/installer.sig" | tr -d '[:space:]')"
+  # $argv is a PHP variable, not a shell expansion.
+  # shellcheck disable=SC2016
+  actual="$(php -r 'echo hash_file("sha384", $argv[1]);' "${tmp}/composer-setup.php")"
+  if [[ -z "${expected}" || "${actual}" != "${expected}" ]]; then
+    rm -rf "${tmp}"
+    module_fail "Composer installer signature check failed"
+    return 1
+  fi
+  php "${tmp}/composer-setup.php" --install-dir=/usr/local/bin --filename=composer --quiet
+  rm -rf "${tmp}"
 }
 
 apply_php() {
@@ -3213,6 +3405,9 @@ apply_php() {
     pkgs+=("${pkg}")
   done < <(php_ext_selected_pkgs)
   pkg_install "${pkgs[@]}"
+  if [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]; then
+    apply_php_composer || return 1
+  fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log_info "DRY-RUN: php -m after installing selected extensions"
     return 0
@@ -3226,6 +3421,10 @@ verify_php() {
   fi
   have_cmd php
   php -v >/dev/null
+  if [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]; then
+    have_cmd composer
+    composer --version >/dev/null
+  fi
 }
 
 aws_cli_arch() {
@@ -3701,8 +3900,8 @@ Selection:
   --select <m1,m2,...>       Comma-separated module ids (see --list-modules)
   --list-modules             Print the built-in and drop-in catalog
   --list-profiles            Print named profiles and the modules each one selects
-  --list-php-ext             Print PHP extensions and current apt candidates
-  --php-ext <e1,e2,...>      PHP extensions to install with the php module
+  --list-php-ext             Print PHP extensions, Composer, and current candidates
+  --php-ext <e1,e2,...>      PHP extensions to install with the php module; include composer to install Composer
   --profile <name>           workstation | dev-workstation | edge-proxy | db-node | homelab | directory | mail-node | media-node
   --theme <name>             amber | cyan | green | mono
   --yes                      Confirm apply without a prompt (required with --no-tui)
@@ -3974,6 +4173,7 @@ select_phase() {
     die "No modules selected"
   fi
   log_info "Selected modules: ${selected//$'\n'/,}"
+  log_info "Unchecked modules are left installed"
 }
 
 report_phase() {
