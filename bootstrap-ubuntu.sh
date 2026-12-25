@@ -2744,6 +2744,7 @@ detect_php_fpm_sock() {
 detect_php_fpm_service() {
   local unit
   unit="$(systemctl list-unit-files 'php*-fpm.service' --no-legend 2>/dev/null | awk '{print $1; exit}')"
+  unit="${unit%.service}"
   if [[ -n "${unit}" ]]; then
     printf '%s' "${unit}"
     return 0
@@ -2765,13 +2766,15 @@ plan_nextcloud() {
 apply_nextcloud() {
   nginx_vendor_or_distro
   repo_apt_update
-  pkg_install nginx mariadb-server redis-server unzip \
-    php-fpm php-cli php-mysql php-xml php-gd php-curl php-zip php-mbstring php-intl php-bcmath php-gmp php-apcu php-imagick
+  pkg_install nginx mariadb-server redis-server unzip php-fpm php-cli
+  pkg_install php-mysql php-xml php-gd php-curl php-zip php-mbstring php-intl php-bcmath php-gmp php-apcu php-imagick
   if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_info "DRY-RUN: enable Nextcloud PHP modules for php-cli and php-fpm"
     log_info "DRY-RUN: download Nextcloud archive to /var/www/nextcloud"
     log_info "DRY-RUN: write /etc/nginx/conf.d/bootstrap-nextcloud.conf and nginx -t"
     return 0
   fi
+  php_enable_ext_ids mysql xml gd curl zip mbstring intl bcmath gmp apcu imagick
   local tmp sock fpm
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/nextcloud.XXXXXX")"
   curl -fsSL "https://download.nextcloud.com/server/releases/latest.zip" -o "${tmp}/nextcloud.zip"
@@ -3137,6 +3140,126 @@ php_ext_selected_pkgs() {
   done
 }
 
+php_ext_mod_names() {
+  local ext="$1"
+  local pkg="" series=""
+  php_ensure_catalog
+  series="${PHP_SERIES}"
+  pkg="$(php_ext_resolve_pkg "${ext}" || true)"
+  {
+    if [[ -n "${pkg}" ]]; then
+      dpkg-query -L "${pkg}" 2>/dev/null || true
+    fi
+    if [[ -n "${series}" ]]; then
+      dpkg-query -L "php${series}-${ext}" 2>/dev/null || true
+    fi
+    if [[ -n "${series}" && -d "/usr/share/php${series}-${ext}" ]]; then
+      find "/usr/share/php${series}-${ext}" -type f -name '*.ini' 2>/dev/null || true
+    fi
+    if [[ -n "${series}" && -f "/etc/php/${series}/mods-available/${ext}.ini" ]]; then
+      printf '%s\n' "/etc/php/${series}/mods-available/${ext}.ini"
+    fi
+  } | awk -F/ '/\.ini$/ {
+    name=$NF
+    sub(/\.ini$/, "", name)
+    if (name != "") print name
+  }' | sort -u
+}
+
+php_enable_mod_for_sapis() {
+  local mod="$1"
+  local series="$2"
+  local sapi
+  local rc=0
+  for sapi in cli fpm; do
+    if have_cmd phpenmod; then
+      if ! phpenmod -v "${series}" -s "${sapi}" "${mod}"; then
+        log_warn "php: failed to enable ${mod} for ${sapi}"
+        rc=1
+      fi
+    else
+      log_warn "php: phpenmod is missing; cannot enable ${mod} for ${sapi}"
+      rc=1
+    fi
+  done
+  return "${rc}"
+}
+
+php_enable_selected_exts() {
+  local ext mod series
+  php_ensure_catalog
+  series="${PHP_SERIES}"
+  if [[ -z "${series}" ]]; then
+    log_warn "php: cannot enable extensions; PHP series is unknown"
+    return 0
+  fi
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]] || continue
+    while IFS= read -r mod; do
+      [[ -z "${mod}" ]] && continue
+      if php_enable_mod_for_sapis "${mod}" "${series}"; then
+        log_info "php: enabled ${mod} for cli and fpm"
+      fi
+    done < <(php_ext_mod_names "${ext}")
+  done
+}
+
+php_enable_ext_ids() {
+  local ext mod series
+  php_ensure_catalog
+  series="${PHP_SERIES}"
+  if [[ -z "${series}" ]]; then
+    log_warn "php: cannot enable extensions; PHP series is unknown"
+    return 0
+  fi
+  for ext in "$@"; do
+    while IFS= read -r mod; do
+      [[ -z "${mod}" ]] && continue
+      if php_enable_mod_for_sapis "${mod}" "${series}"; then
+        log_info "php: enabled ${mod} for cli and fpm"
+      fi
+    done < <(php_ext_mod_names "${ext}")
+  done
+}
+
+php_fpm_bin() {
+  local series
+  series="$(detect_php_series)"
+  if [[ -n "${series}" && -x "/usr/sbin/php-fpm${series}" ]]; then
+    printf '%s' "/usr/sbin/php-fpm${series}"
+    return 0
+  fi
+  if have_cmd php-fpm; then
+    command -v php-fpm
+    return 0
+  fi
+  return 1
+}
+
+php_restart_fpm() {
+  local svc
+  svc="$(detect_php_fpm_service)"
+  svc="${svc%.service}"
+  enable_unit "${svc}" || return 1
+  if ! systemctl restart "${svc}"; then
+    module_fail "failed to restart ${svc}.service after enabling PHP modules"
+    return 1
+  fi
+}
+
+php_sapi_has_mod() {
+  local sapi="$1"
+  local mod="$2"
+  local series="$3"
+  local match
+  for match in /etc/php/"${series}"/"${sapi}"/conf.d/*"${mod}".ini; do
+    if [[ -e "${match}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 apply_php_ext_csv() {
   local csv="$1"
   local -a parts=()
@@ -3370,6 +3493,8 @@ plan_php() {
   plan_add "php: $(php_version_label)"
   plan_add "php: install php-cli php-fpm ${pkgs}"
   plan_add "php: extensions $(php_ext_selected_csv)"
+  plan_add "php: enable selected extensions for php-cli and php-fpm"
+  plan_add "php: restart php-fpm so FPM loads the enabled modules"
   if [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]; then
     plan_add "php: install or update Composer from getcomposer.org"
   fi
@@ -3398,29 +3523,59 @@ apply_php_composer() {
 }
 
 apply_php() {
-  local -a pkgs=(php-cli php-fpm)
+  local -a ext_pkgs=()
   local pkg
+  pkg_install php-cli php-fpm
   while IFS= read -r pkg; do
     [[ -z "${pkg}" ]] && continue
-    pkgs+=("${pkg}")
+    ext_pkgs+=("${pkg}")
   done < <(php_ext_selected_pkgs)
-  pkg_install "${pkgs[@]}"
-  if [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]; then
-    apply_php_composer || return 1
+  if ((${#ext_pkgs[@]} > 0)); then
+    pkg_install "${ext_pkgs[@]}"
   fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log_info "DRY-RUN: php -m after installing selected extensions"
-    return 0
+    log_info "DRY-RUN: enable selected PHP extensions for php-cli and php-fpm"
+    log_info "DRY-RUN: restart php-fpm after enabling modules"
+    log_info "DRY-RUN: php -m and php-fpm -m after installing selected extensions"
+  else
+    php_enable_selected_exts
+    php_restart_fpm || return 1
+  fi
+  if [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]; then
+    apply_php_composer || return 1
   fi
 }
 
 verify_php() {
+  local ext mod series fpm_bin
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log_info "DRY-RUN: skip verify php"
     return 0
   fi
   have_cmd php
   php -v >/dev/null
+  php_ensure_catalog
+  series="${PHP_SERIES}"
+  fpm_bin="$(php_fpm_bin || true)"
+  if [[ -z "${fpm_bin}" ]]; then
+    module_fail "php-fpm binary is missing after install"
+    return 1
+  fi
+  "${fpm_bin}" -m >/dev/null
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    [[ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 1 ]] || continue
+    while IFS= read -r mod; do
+      [[ -z "${mod}" ]] && continue
+      if ! php_sapi_has_mod cli "${mod}" "${series}"; then
+        module_fail "PHP module ${mod} is not enabled for cli"
+        return 1
+      fi
+      if ! php_sapi_has_mod fpm "${mod}" "${series}"; then
+        module_fail "PHP module ${mod} is not enabled for fpm"
+        return 1
+      fi
+    done < <(php_ext_mod_names "${ext}")
+  done
   if [[ "${PHP_COMPOSER_SELECTED}" -eq 1 ]]; then
     have_cmd composer
     composer --version >/dev/null
