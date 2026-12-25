@@ -20,8 +20,8 @@ sudo ./bootstrap-ubuntu.sh --dry-run --no-tui --select base,cli,python,ops
 | `--tui` / `--no-tui` | Force or disable the checklist UI |
 | `--list-modules` | Print module ids, categories, and defaults |
 | `--list-profiles` | Print named profiles and the modules each one selects |
-| `--list-php-ext` | Print PHP extensions and the current apt candidate for each |
-| `--php-ext e1,e2` | PHP extensions installed with the `php` module |
+| `--list-php-ext` | Print the PHP version, Composer, and extension candidates |
+| `--php-ext e1,e2` | PHP extensions installed with the `php` module; include `composer` to install Composer |
 | `--select m1,m2` | Comma-separated module ids |
 | `--profile NAME` | `workstation`, `dev-workstation`, `edge-proxy`, `db-node`, `homelab`, `directory`, `mail-node`, `media-node` |
 | `--theme NAME` | `amber`, `cyan`, `green`, `mono` |
@@ -38,13 +38,13 @@ Non-interactive runs (`--no-tui` or no TTY) require `--select`, `--profile`, or 
 
 TUI keys: `Up`/`Down` or `j`/`k`, `PgUp`/`PgDn`, `Space` toggle, `m` cycle repo mode (`AUTO`/`DISTRO`/`VENDOR`), `Space` on `php` opens the extension submenu, `e` reopens that submenu, `p` cycle preset (`dev`/`edge`/`db`/`directory`/`mail`/`media`), `a` all, `n` none, `d` preview, `Enter` confirm, `q` quit.
 
-The checklist starts with every box empty unless `--profile` or another explicit selection (`--select`, `--import-profile`) is given. Space toggles a row. `--profile` loads a grouped setup. Installed Python versions still show the patch version in the description.
+The checklist starts with every box empty unless `--profile` or another explicit selection (`--select`, `--import-profile`) is given. Space toggles a row. `--profile` loads a grouped setup. Unchecked modules are left installed. Installed Python versions still show the patch version in the description.
 
 Python is listed as the toolchain plus the newest three stable releases from python.org, newest first. A version already on the host stays unchecked and shows the installed patch version, including the system `python3` even when the `python` command is absent.
 
 Each run refreshes apt indexes on apply, then installs the current candidate for every selected package. Vendor tools resolve the current release at runtime: Nextcloud `latest.zip`, the uv installer, AWS CLI v2 from `awscli.amazonaws.com`, and the Origin CLI `latest` channel. `--dry-run` reports candidates from the existing apt indexes and does not refresh them.
 
-PHP extensions start unchecked. Selecting `php` in the TUI opens the extension submenu. `--php-ext` still sets extensions from the command line, and `e` reopens the submenu on the `php` row.
+The PHP row shows the installed or available PHP version, the same way Python rows show theirs. PHP extensions and Composer start unchecked. Selecting `php` in the TUI opens a submenu for extensions and Composer. `--php-ext mysql,composer` sets those from the command line, and `e` reopens the submenu on the `php` row. Leaving an extension or Composer unchecked leaves any existing install in place.
 
 ### Catalog categories
 

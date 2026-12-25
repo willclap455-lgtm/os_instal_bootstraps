@@ -150,8 +150,19 @@ load_script() {
   for ext in "${PHP_EXT_ORDER[@]}"; do
     [ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 0 ]
   done
+  [ "${PHP_COMPOSER_SELECTED}" -eq 0 ]
   [ "${MOD_DEFAULT[base]}" -eq 0 ]
   [ "${MOD_DEFAULT[ops]}" -eq 0 ]
+}
+
+@test "unchecked modules are left installed" {
+  run bash "${SCRIPT}" --dry-run --no-tui --select base --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"Unchecked modules are left installed"* ]]
+  [[ "${output}" != *"apt-get remove"* ]]
+  [[ "${output}" != *"apt-get purge"* ]]
+  run grep -E 'apt-get (remove|purge)|pkg_remove' "${SCRIPT}"
+  [ "${status}" -ne 0 ]
 }
 
 @test "python menu offers the newest three versions and leaves the system interpreter unchecked" {
@@ -435,8 +446,8 @@ for _ in range(php_idx):
     os.write(fd, b"j")
     time.sleep(0.03)
 os.write(fd, b" ")
-buf += read_until(lambda b: b"PHP extensions" in b, 8)
-if b"PHP extensions" not in buf:
+buf += read_until(lambda b: b"composer" in b and b"space toggle" in b and b"PHP" in b, 8)
+if b"composer" not in buf or b"PHP" not in buf:
     sys.stderr.write("PHP extension submenu was not rendered\n")
     os.kill(pid, signal.SIGKILL)
     sys.exit(1)
@@ -464,7 +475,8 @@ sys.stdout.buffer.write(buf)
 sys.exit(0)
 PY
   [ "${status}" -eq 0 ]
-  [[ "${output}" == *"PHP extensions"* ]]
+  [[ "${output}" == *"composer"* ]]
+  [[ "${output}" == *"PHP"* ]]
 }
 
 @test "--list-modules prints a rich catalog" {
@@ -523,7 +535,18 @@ EOF
   [ "${status}" -eq 0 ]
   [[ "${output}" == *"mysql"* ]]
   [[ "${output}" == *"redis"* ]]
+  [[ "${output}" == *"composer"* ]]
   [[ "${output}" == *"CANDIDATE"* ]]
+  [[ "${output}" == *"PHP "* ]]
+}
+
+@test "php catalog caches the distro PHP version and extension packages" {
+  load_script
+  php_ensure_catalog
+  [ -n "${PHP_SERIES}" ]
+  [[ "${MOD_TITLE[php]}" == "PHP ${PHP_SERIES}" ]]
+  [[ "$(php_version_label)" == *"PHP "* ]]
+  [ "$(php_ext_resolve_pkg mysql)" = "php-mysql" ] || [ "$(php_ext_resolve_pkg mysql)" = "php${PHP_SERIES}-mysql" ]
 }
 
 @test "unknown php extension is rejected" {
@@ -547,6 +570,15 @@ EOF
   [[ "${output}" == *"php: extensions"* ]]
   [[ "${output}" != *"php: extensions mysql"* ]]
   [[ "${output}" != *"php: extensions redis"* ]]
+  [[ "${output}" != *"install or update Composer"* ]]
+}
+
+@test "php dry-run can install composer with selected extensions" {
+  run bash "${SCRIPT}" --dry-run --no-tui --select php --php-ext mysql,composer --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"php: extensions composer,mysql"* ]]
+  [[ "${output}" == *"php: install or update Composer from getcomposer.org"* ]]
+  [[ "${output}" == *"getcomposer.org"* ]]
 }
 
 @test "awscli and origin dry-run fetch current installers" {
