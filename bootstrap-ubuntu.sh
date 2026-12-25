@@ -46,6 +46,7 @@ TUI_OFFSET=0
 TUI_LOG_LINES=()
 LIST_MODULES=0
 LIST_PHP_EXT=0
+LIST_PROFILES=0
 LOCK_FD_OPEN=0
 PRESET_NAME=""
 INTERRUPT_MARKED=0
@@ -748,7 +749,7 @@ tui_draw_log() {
     printf '%s%s%s\n' "${accent}" "${BOX_V}" "${reset}"
   done
   printf '%s%s%s%s%s\n' "${accent}" "${BOX_BL}" "$(tui_hline "${inner}")" "${BOX_BR}" "${reset}"
-  printf '%s %s/%s  up/down j/k  pgup/pgdn  space toggle  m repo  e php-ext  p preset  a all  n none  d preview  enter confirm  q quit%s\n' \
+  printf '%s %s/%s  up/down j/k  pgup/pgdn  space toggle  php space opens extensions  m repo  p preset  a all  n none  d preview  enter confirm  q quit%s\n' \
     "${dim}" "$((TUI_CURSOR + 1))" "${#MOD_ORDER[@]}" "${reset}"
 }
 
@@ -917,7 +918,19 @@ mod_cycle_preset() {
 }
 
 apply_profile_defaults() {
-  scan_installed_modules
+  prepare_empty_checklist
+}
+
+list_profiles() {
+  printf '%-18s %s\n' "PROFILE" "MODULES"
+  printf '%-18s %s\n' "workstation" "base,cli,python,audio,ffmpeg,ops"
+  printf '%-18s %s\n' "dev-workstation" "base,cli,python,node,golang,rust,docker,awscli,origin,ops"
+  printf '%-18s %s\n' "edge-proxy" "base,cli,nginx,certbot,haproxy,ops"
+  printf '%-18s %s\n' "db-node" "base,cli,postgres,mysql,mariadb,redis,sqlite,ops"
+  printf '%-18s %s\n' "homelab" "base,cli,python,nginx,docker,postgres,samba,nextcloud,cockpit,ops"
+  printf '%-18s %s\n' "directory" "base,cli,ldap,samba,kerberos,sssd,winbind,ops"
+  printf '%-18s %s\n' "mail-node" "base,cli,postfix,dovecot,rspamd,opendkim,ops"
+  printf '%-18s %s\n' "media-node" "base,cli,ffmpeg,audio,sox,imagemagick,mpd,icecast,Jellyfin,Plex,ops"
 }
 
 apply_named_profile() {
@@ -1016,6 +1029,10 @@ tui_select_loop() {
         ;;
       ' ')
         mod_toggle "${id}"
+        if [[ "${id}" == "php" && "${MOD_SELECTED[php]:-0}" -eq 1 ]]; then
+          tui_php_ext_loop
+          php_refresh_menu_desc
+        fi
         ;;
       m | M)
         mod_cycle_repo "${id}"
@@ -1024,8 +1041,9 @@ tui_select_loop() {
       e | E)
         if [[ "${id}" == "php" ]]; then
           tui_php_ext_loop
+          php_refresh_menu_desc
         else
-          TUI_LOG_LINES+=("php extensions: move to the php row, then press e")
+          TUI_LOG_LINES+=("php extensions: select php to open the extension submenu")
         fi
         ;;
       p | P)
@@ -2332,106 +2350,7 @@ mariadb_server_installed() {
   pkg_is_installed mariadb-server || pkg_is_installed mariadb-server-core
 }
 
-pkg_module_installed() {
-  local id="$1"
-  local pkg=""
-  while IFS= read -r pkg; do
-    [[ -z "${pkg}" ]] && continue
-    pkg_is_installed "${pkg}"
-    return $?
-  done < <(split_words "${MOD_PKGS[${id}]:-}")
-  return 1
-}
-
-module_is_installed() {
-  local id="$1"
-  local detector="installed_${id}"
-  if declare -F "${detector}" >/dev/null 2>&1; then
-    "${detector}"
-    return $?
-  fi
-  if [[ "${id}" == python3.* ]]; then
-    [[ -n "${PY_VER_INSTALLED[${id#python}]:-}" ]]
-    return $?
-  fi
-  case "${id}" in
-    base)
-      pkg_is_installed ufw && pkg_is_installed fail2ban
-      return $?
-      ;;
-    python)
-      pkg_is_installed python3-venv && { [[ -x "${TARGET_HOME}/.local/bin/uv" ]] || [[ -d "${TARGET_HOME}/.pyenv" ]]; }
-      return $?
-      ;;
-    awscli)
-      have_cmd aws
-      return $?
-      ;;
-    origin)
-      if [[ -n "${TARGET_HOME}" && -x "${TARGET_HOME}/.local/bin/origin" ]]; then
-        return 0
-      fi
-      have_cmd origin
-      return $?
-      ;;
-    php)
-      pkg_is_installed php-cli || pkg_is_installed php
-      return $?
-      ;;
-    nginx)
-      pkg_is_installed nginx || pkg_is_installed nginx-core
-      return $?
-      ;;
-    mysql)
-      mysql_server_installed
-      return $?
-      ;;
-    postgres)
-      pkg_is_installed postgresql
-      return $?
-      ;;
-    samba)
-      pkg_is_installed samba
-      return $?
-      ;;
-    nextcloud)
-      [[ -f /var/www/nextcloud/index.php ]]
-      return $?
-      ;;
-    docker)
-      pkg_is_installed docker-ce || pkg_is_installed docker.io
-      return $?
-      ;;
-    Jellyfin | jellyfin)
-      pkg_is_installed jellyfin
-      return $?
-      ;;
-    Plex | plex)
-      pkg_is_installed plexmediaserver
-      return $?
-      ;;
-    nagioscore)
-      pkg_is_installed nagios4
-      return $?
-      ;;
-    nagiosxi)
-      [[ -d /usr/local/nagiosxi ]]
-      return $?
-      ;;
-    ops)
-      [[ -f /etc/systemd/journald.conf.d/bootstrap.conf ]]
-      return $?
-      ;;
-  esac
-  if [[ "${MOD_KIND[${id}]:-}" == "pkg" ]]; then
-    pkg_module_installed "${id}"
-    return $?
-  fi
-  return 1
-}
-
-scan_installed_modules() {
-  local id
+prepare_empty_checklist() {
   local minor=""
   load_installed_pkg_cache
   python_register_versions
@@ -2440,13 +2359,9 @@ scan_installed_modules() {
     MOD_DESC["python${minor}"]="$(python_version_desc "${minor}")"
   done
   mod_select_none
-  for id in "${MOD_ORDER[@]}"; do
-    if module_is_installed "${id}"; then
-      MOD_SELECTED["${id}"]=1
-    fi
-  done
-  php_ext_scan_installed
-  log_info "Checked modules already installed on this host"
+  php_ext_init_defaults
+  php_refresh_menu_desc
+  log_info "Checklist starts empty; use --profile or Space to select modules"
 }
 
 module_selected() {
@@ -3044,41 +2959,6 @@ php_ext_init_defaults() {
   done
 }
 
-php_ext_is_installed() {
-  local ext="$1"
-  local pkg=""
-  if pkg_is_installed "php-${ext}"; then
-    return 0
-  fi
-  if [[ "${PKG_CACHE_READY}" -eq 1 ]]; then
-    for pkg in "${!PKG_INSTALLED[@]}"; do
-      if [[ "${pkg}" == php*-"${ext}" ]]; then
-        return 0
-      fi
-    done
-    return 1
-  fi
-  if pkg="$(php_ext_resolve_pkg "${ext}")"; then
-    pkg_is_installed "${pkg}"
-    return $?
-  fi
-  return 1
-}
-
-php_ext_scan_installed() {
-  local ext
-  if [[ "${PHP_EXT_EXPLICIT}" -eq 1 ]]; then
-    return 0
-  fi
-  for ext in "${PHP_EXT_ORDER[@]}"; do
-    if php_ext_is_installed "${ext}"; then
-      PHP_EXT_SELECTED["${ext}"]=1
-    else
-      PHP_EXT_SELECTED["${ext}"]=0
-    fi
-  done
-}
-
 php_pkg_candidate() {
   local pkg="$1"
   local cand
@@ -3118,6 +2998,19 @@ php_ext_resolve_pkg() {
     fi
   fi
   return 1
+}
+
+php_refresh_menu_desc() {
+  local csv
+  if [[ -z "${MOD_TITLE[php]+x}" ]]; then
+    return 0
+  fi
+  csv="$(php_ext_selected_csv)"
+  if [[ -n "${csv}" ]]; then
+    MOD_DESC[php]="php-cli php-fpm; extensions ${csv}"
+  else
+    MOD_DESC[php]="space opens PHP extension submenu"
+  fi
 }
 
 php_ext_selected_csv() {
@@ -3172,6 +3065,7 @@ apply_php_ext_csv() {
     fi
   done
   MOD_SELECTED[php]=1
+  php_refresh_menu_desc
 }
 
 list_php_ext() {
@@ -3278,10 +3172,12 @@ tui_php_ext_loop() {
         ;;
       '' | $'\n' | $'\r')
         MOD_SELECTED[php]=1
+        php_refresh_menu_desc
         TUI_LOG_LINES+=("php extensions: $(php_ext_selected_csv)")
         return 0
         ;;
       q | Q | $'\x1b')
+        php_refresh_menu_desc
         return 0
         ;;
     esac
@@ -3620,7 +3516,7 @@ init_builtin_modules() {
   register_pkg_module "rust" "Rust" "rustc cargo" 0 "languages" "rustc cargo" ""
   register_pkg_module "java" "Java JDK" "default-jdk" 0 "languages" "default-jdk" ""
   register_pkg_module "ruby" "Ruby" "ruby ruby-dev" 0 "languages" "ruby ruby-dev" ""
-  register_module "php" "PHP" "php-cli php-fpm plus selectable extensions" 0 \
+  register_module "php" "PHP" "space opens PHP extension submenu" 0 \
     probe_php plan_php apply_php verify_php "languages"
   register_pkg_module "perl" "Perl" "perl" 0 "languages" "perl" ""
 
@@ -3804,6 +3700,7 @@ Selection:
   --no-tui                   Disable TUI (CI/SSH without TTY)
   --select <m1,m2,...>       Comma-separated module ids (see --list-modules)
   --list-modules             Print the built-in and drop-in catalog
+  --list-profiles            Print named profiles and the modules each one selects
   --list-php-ext             Print PHP extensions and current apt candidates
   --php-ext <e1,e2,...>      PHP extensions to install with the php module
   --profile <name>           workstation | dev-workstation | edge-proxy | db-node | homelab | directory | mail-node | media-node
@@ -3825,7 +3722,8 @@ Paths:
   -h, --help                 Show this help
 
 TUI keys: Up/Down j/k, PgUp/PgDn, Space toggle, m repo AUTO/DISTRO/VENDOR,
-          e PHP extensions, p preset dev/edge/db/directory/mail/media,
+          Space on php opens the extension submenu, e reopens that submenu,
+          p preset dev/edge/db/directory/mail/media,
           a all, n none, d preview, Enter confirm, q quit
 EOF
 }
@@ -3849,6 +3747,9 @@ parse_cli() {
         ;;
       --list-php-ext)
         LIST_PHP_EXT=1
+        ;;
+      --list-profiles)
+        LIST_PROFILES=1
         ;;
       --php-ext)
         shift
@@ -4044,7 +3945,7 @@ confirm_review() {
 
 select_phase() {
   log_info "Phase SELECT"
-  scan_installed_modules
+  prepare_empty_checklist
   if [[ -n "${IMPORT_PROFILE_PATH}" ]]; then
     import_profile "${IMPORT_PROFILE_PATH}"
   fi
@@ -4123,6 +4024,10 @@ main() {
     list_php_ext
     return 0
   fi
+  if [[ "${LIST_PROFILES}" -eq 1 ]]; then
+    list_profiles
+    return 0
+  fi
   if [[ -n "${ROLLBACK_TS}" ]]; then
     resolve_target_user
     require_root_for_mutation
@@ -4138,9 +4043,6 @@ main() {
   state_init
   load_dropins
   python_register_versions
-  if [[ -n "${EXPORT_PROFILE_PATH}" && -z "${SELECT_CSV}" && -z "${PROFILE}" && "${MODE_TUI}" == "no" ]]; then
-    scan_installed_modules
-  fi
   select_phase
   if [[ -n "${EXPORT_PROFILE_PATH}" ]]; then
     export_profile "${EXPORT_PROFILE_PATH}"
