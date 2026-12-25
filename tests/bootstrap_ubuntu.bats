@@ -51,6 +51,7 @@ load_script() {
   [[ "${output}" == *"--theme"* ]]
   [[ "${output}" == *"--no-tui"* ]]
   [[ "${output}" == *"--list-modules"* ]]
+  [[ "${output}" == *"--list-profiles"* ]]
   [[ "${output}" == *"--replace-db"* ]]
 }
 
@@ -139,23 +140,21 @@ load_script() {
   [ "${MOD_SELECTED[base]}" -eq 0 ]
 }
 
-@test "installed modules start checked and missing modules stay unchecked" {
+@test "checklist starts empty even when modules are already installed" {
   load_script
-  scan_installed_modules
-  if dpkg-query -W -f='${Status}' mysql-server 2>/dev/null | grep -q 'install ok installed'; then
-    [ "${MOD_SELECTED[mysql]}" -eq 1 ]
-  fi
-  if dpkg-query -W -f='${Status}' jellyfin 2>/dev/null | grep -q 'install ok installed'; then
-    [ "${MOD_SELECTED[Jellyfin]}" -eq 1 ]
-  fi
-  if ! dpkg-query -W -f='${Status}' nginx 2>/dev/null | grep -q 'install ok installed'; then
-    [ "${MOD_SELECTED[nginx]}" -eq 0 ]
-  fi
+  prepare_empty_checklist
+  local id ext
+  for id in "${MOD_ORDER[@]}"; do
+    [ "${MOD_SELECTED[${id}]}" -eq 0 ]
+  done
+  for ext in "${PHP_EXT_ORDER[@]}"; do
+    [ "${PHP_EXT_SELECTED[${ext}]:-0}" -eq 0 ]
+  done
   [ "${MOD_DEFAULT[base]}" -eq 0 ]
   [ "${MOD_DEFAULT[ops]}" -eq 0 ]
 }
 
-@test "python menu offers the newest three versions and checks the system interpreter" {
+@test "python menu offers the newest three versions and leaves the system interpreter unchecked" {
   local sys minor
   sys="$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')"
   minor="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
@@ -166,13 +165,31 @@ load_script() {
   [[ "${output}" == *"python${minor}"* ]]
   load_script
   resolve_target_user
-  scan_installed_modules
-  [ "${MOD_SELECTED[python${minor}]}" -eq 1 ]
+  prepare_empty_checklist
+  [ "${MOD_SELECTED[python${minor}]}" -eq 0 ]
   [[ "${MOD_DESC[python${minor}]}" == *"installed Python ${sys}"* ]]
   run bash "${SCRIPT}" --dry-run --no-tui --select "python${minor}" --theme mono
   [ "${status}" -eq 0 ]
   [[ "${output}" == *"python${minor}:"* ]]
   [[ "${output}" == *"installed Python ${sys}"* ]]
+}
+
+@test "--list-profiles prints grouped setups" {
+  run bash "${SCRIPT}" --list-profiles
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"workstation"* ]]
+  [[ "${output}" == *"dev-workstation"* ]]
+  [[ "${output}" == *"homelab"* ]]
+  [[ "${output}" == *"media-node"* ]]
+}
+
+@test "--profile still selects a grouped setup after the empty start" {
+  load_script
+  prepare_empty_checklist
+  apply_named_profile "dev-workstation"
+  [ "${MOD_SELECTED[python]}" -eq 1 ]
+  [ "${MOD_SELECTED[docker]}" -eq 1 ]
+  [ "${MOD_SELECTED[nginx]}" -eq 0 ]
 }
 
 @test "select all and select none update every module" {
@@ -338,8 +355,11 @@ while time.time() < deadline:
         if not chunk:
             break
         buf += chunk
-        if b"[X]" in buf or b"[ ]" in buf or b"bootstrap-ubuntu" in buf:
+        if b"[ ]" in buf and b"bootstrap-ubuntu" in buf:
             saw_ui = True
+            if b"[X]" in buf:
+                sys.stderr.write("TUI started with a checked module\n")
+                sys.exit(1)
             os.write(fd, b"q")
             break
 
@@ -369,7 +389,82 @@ if not saw_ui:
 sys.exit(0 if os.WIFEXITED(status) else 1)
 PY
   [ "${status}" -eq 0 ]
-  [[ "${output}" == *"[X]"* || "${output}" == *"[ ]"* || "${output}" == *"bootstrap-ubuntu"* ]]
+  [[ "${output}" == *"[ ]"* ]]
+  [[ "${output}" != *"[X]"* ]]
+}
+
+@test "--tui opens the PHP extension submenu when php is selected" {
+  load_script
+  python_register_versions
+  php_idx="$(mod_index_of php)"
+  run python3 - "${SCRIPT}" "${php_idx}" <<'PY'
+import os, pty, select, sys, time, signal
+
+script = sys.argv[1]
+php_idx = int(sys.argv[2])
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm"
+    os.execvp("bash", ["bash", script, "--tui", "--dry-run", "--theme", "mono"])
+
+def read_until(pred, timeout):
+    buf = b""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if fd not in ready:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if pred(buf):
+            return buf
+    return buf
+
+buf = read_until(lambda b: b"[ ]" in b and b"bootstrap-ubuntu" in b, 10)
+if b"[ ]" not in buf:
+    sys.stderr.write("TUI checklist was not rendered\n")
+    os.kill(pid, signal.SIGKILL)
+    sys.exit(1)
+
+for _ in range(php_idx):
+    os.write(fd, b"j")
+    time.sleep(0.03)
+os.write(fd, b" ")
+buf += read_until(lambda b: b"PHP extensions" in b, 8)
+if b"PHP extensions" not in buf:
+    sys.stderr.write("PHP extension submenu was not rendered\n")
+    os.kill(pid, signal.SIGKILL)
+    sys.exit(1)
+
+os.write(fd, b"\r")
+time.sleep(0.2)
+os.write(fd, b"q")
+buf += read_until(lambda b: False, 2)
+
+try:
+    os.close(fd)
+except OSError:
+    pass
+try:
+    _, status = os.waitpid(pid, os.WNOHANG)
+    if status == 0:
+        time.sleep(0.5)
+        waited, status = os.waitpid(pid, os.WNOHANG)
+        if waited == 0:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+except ChildProcessError:
+    status = 0
+sys.stdout.buffer.write(buf)
+sys.exit(0)
+PY
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"PHP extensions"* ]]
 }
 
 @test "--list-modules prints a rich catalog" {
@@ -444,6 +539,14 @@ EOF
   [[ "${output}" == *"php-mysql"* || "${output}" == *"php8."* ]]
   [[ "${output}" == *"Runtime candidate versions"* ]]
   [[ "${output}" == *"Dry-run complete"* ]]
+}
+
+@test "selecting php without --php-ext leaves extensions empty" {
+  run bash "${SCRIPT}" --dry-run --no-tui --select php --theme mono
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"php: extensions"* ]]
+  [[ "${output}" != *"php: extensions mysql"* ]]
+  [[ "${output}" != *"php: extensions redis"* ]]
 }
 
 @test "awscli and origin dry-run fetch current installers" {
