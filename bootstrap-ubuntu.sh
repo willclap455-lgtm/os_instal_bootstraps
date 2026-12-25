@@ -2760,11 +2760,13 @@ probe_nextcloud() {
 
 plan_nextcloud() {
   plan_add "nextcloud: install nginx php-fpm mariadb-server redis-server and Nextcloud PHP modules"
+  plan_add "nextcloud: PHP packages come from Ondřej Surý packages.sury.org unless php repo mode is DISTRO"
   plan_add "nextcloud: download Nextcloud into /var/www/nextcloud and write nginx site config"
 }
 
 apply_nextcloud() {
   nginx_vendor_or_distro
+  php_sury_repo || return 1
   repo_apt_update
   pkg_install nginx mariadb-server redis-server unzip php-fpm php-cli
   pkg_install php-mysql php-xml php-gd php-curl php-zip php-mbstring php-intl php-bcmath php-gmp php-apcu php-imagick
@@ -3463,10 +3465,57 @@ tui_php_ext_loop() {
   done
 }
 
+php_invalidate_catalog() {
+  PHP_CATALOG_READY=0
+  PHP_SERIES=""
+  PHP_AVAILABLE_VER=""
+  APT_CANDIDATE_CACHE=()
+  PHP_EXT_PKG=()
+}
+
+php_sury_repo() {
+  local mode="${MOD_REPO_MODE[php]:-AUTO}"
+  local rc=0
+  local keyring="${APT_KEYRING_DIR}/php.gpg"
+  if [[ "${mode}" == "DISTRO" ]]; then
+    MOD_REPO_EFFECTIVE[php]="DISTRO"
+    log_info "php repo mode DISTRO"
+    return 0
+  fi
+  repo_ensure_deb822 "php" "https://packages.sury.org/php" "${OS_CODENAME}" "main" \
+    "https://packages.sury.org/php/apt.gpg" "${OS_ARCH}" || rc=$?
+  if [[ "${rc}" -eq 2 ]]; then
+    if [[ "${mode}" == "VENDOR" ]]; then
+      module_fail "php vendor repo requested but suite ${OS_CODENAME} is unavailable"
+      return 1
+    fi
+    log_warn "php: packages.sury.org suite ${OS_CODENAME} missing; using distro PHP"
+    MOD_REPO_EFFECTIVE[php]="DISTRO"
+    return 0
+  fi
+  if [[ "${rc}" -ne 0 ]]; then
+    return "${rc}"
+  fi
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    if ! gpg --show-keys --with-fingerprint "${keyring}" 2>/dev/null \
+      | grep -q "1505 8500 A023 5D97 F5D1  0063 B188 E2B6 95BD 4743"; then
+      module_fail "PHP keyring is missing DEB.SURY.ORG signing key 15058500A0235D97F5D10063B188E2B695BD4743"
+      return 1
+    fi
+  fi
+  repo_apt_update || return 1
+  php_invalidate_catalog
+  php_ensure_catalog
+  MOD_REPO_EFFECTIVE[php]="VENDOR"
+  log_info "php: using Ondřej Surý packages from https://packages.sury.org/php (${OS_CODENAME})"
+}
+
 probe_php() {
   local pkg info
   MOD_STATUS[php]="PROBE"
+  php_sury_repo || return 1
   php_ensure_catalog
+  log_info "php repo mode ${MOD_REPO_MODE[php]:-AUTO} effective ${MOD_REPO_EFFECTIVE[php]:-AUTO}"
   log_info "php $(php_version_label)"
   info="$(repo_policy_info "php-cli")"
   log_info "php php-cli: ${info}"
@@ -3490,6 +3539,8 @@ plan_php() {
   local pkgs
   php_ensure_catalog
   pkgs="$(php_ext_selected_pkgs | tr '\n' ' ')"
+  plan_add "php: repo mode ${MOD_REPO_MODE[php]:-AUTO} effective ${MOD_REPO_EFFECTIVE[php]:-packages.sury.org}"
+  plan_add "php: install PHP from Ondřej Surý packages.sury.org unless repo mode is DISTRO"
   plan_add "php: $(php_version_label)"
   plan_add "php: install php-cli php-fpm ${pkgs}"
   plan_add "php: extensions $(php_ext_selected_csv)"
@@ -3525,6 +3576,7 @@ apply_php_composer() {
 apply_php() {
   local -a ext_pkgs=()
   local pkg
+  php_sury_repo || return 1
   pkg_install php-cli php-fpm
   while IFS= read -r pkg; do
     [[ -z "${pkg}" ]] && continue
@@ -3870,7 +3922,7 @@ init_builtin_modules() {
   register_pkg_module "rust" "Rust" "rustc cargo" 0 "languages" "rustc cargo" ""
   register_pkg_module "java" "Java JDK" "default-jdk" 0 "languages" "default-jdk" ""
   register_pkg_module "ruby" "Ruby" "ruby ruby-dev" 0 "languages" "ruby ruby-dev" ""
-  register_module "php" "PHP" "space opens PHP extension submenu" 0 \
+  register_module "php" "PHP" "Ondřej Surý packages; space opens extension submenu" 0 \
     probe_php plan_php apply_php verify_php "languages"
   register_pkg_module "perl" "Perl" "perl" 0 "languages" "perl" ""
 
