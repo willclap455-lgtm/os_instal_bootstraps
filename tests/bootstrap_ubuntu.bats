@@ -559,6 +559,7 @@ EOF
   run bash "${SCRIPT}" --dry-run --no-tui --select php --php-ext mysql,redis --theme mono
   [ "${status}" -eq 0 ]
   [[ "${output}" == *"php: extensions mysql,redis"* ]]
+  [[ "${output}" == *"php: enable selected extensions for php-cli and php-fpm"* ]]
   [[ "${output}" == *"php-mysql"* || "${output}" == *"php8."* ]]
   [[ "${output}" == *"Runtime candidate versions"* ]]
   [[ "${output}" == *"Dry-run complete"* ]]
